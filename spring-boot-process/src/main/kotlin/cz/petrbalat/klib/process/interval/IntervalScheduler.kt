@@ -12,12 +12,14 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -27,7 +29,6 @@ import java.time.Instant
 import java.time.LocalDateTime
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.CancellationException
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -70,32 +71,38 @@ class IntervalScheduler<K : Any>(
      * Naplánovaný interval: [running] (onStart už proběhl) + [replaced] (zrušen kvůli
      * replace-on-reschedule, ne definitivně). AtomicBoolean — nastavují se z jiných vláken.
      */
-    private inner class Interval(val id: K, private val previousJobs: List<Job>) : IntervalHandle {
+    private inner class Interval(val id: K, val previousJobs: List<Job>) : IntervalHandle {
         lateinit var job: Job
         val running = AtomicBoolean(false)
         val replaced = AtomicBoolean(false)
 
         override suspend fun cancelAndJoin() {
-            // remove(id, this) — novější verzi téhož id (replace) nechá být
-            synchronized(lock) { intervals.remove(id, this) }
+            // odebrání jen této instance — novější verzi téhož id (replace) nechá být
+            synchronized(lock) {
+                val slot = slots[id]
+                if (slot?.active === this) {
+                    slot.active = null
+                    if (slot.jobs.isEmpty()) slots.remove(id)
+                }
+            }
             job.cancel(CancellationException("Interval $id preempted"))
             previousJobs.joinAll()
             job.join()
         }
     }
 
+    private inner class Slot(
+        var active: Interval? = null,
+        val jobs: MutableSet<Job> = LinkedHashSet(),
+    )
+
     // SupervisorJob → pád jednoho intervalu nezruší ostatní.
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default + CoroutineName("interval-scheduler")
     )
 
-    // Aktivní intervaly podle id. Po dokončení se záznam odstraní přes
-    // invokeOnCompletion variantou remove(key, value) — neodstraní novější
-    // záznam, pokud byl id mezitím nahrazen (replace-on-reschedule).
-    private val intervals = ConcurrentHashMap<K, Interval>()
-
-    // Všechny dosud nedoběhlé joby pro id (včetně dobíhajícího onEnd po cancel/skip/replace) — přístup pod [lock].
-    private val jobs = HashMap<K, MutableSet<Job>>()
+    // Aktivní intervaly a jejich dosud nedoběhlé joby podle id (včetně dobíhajícího onEnd) pod [lock].
+    private val slots = HashMap<K, Slot>()
 
     /** nastavený před zrušením scope — konec intervalů pak hlásí [EndReason.Shutdown] */
     private val shuttingDown = AtomicBoolean(false)
@@ -141,7 +148,12 @@ class IntervalScheduler<K : Any>(
         // Replace-on-reschedule: zruš předchozí instanci (jeho onEnd doběhne, pokud běžel).
         // replaced jen když opravdu vznikne nástupce — jinak by konzument čekal restart, který nepřijde.
         // Nastavit PŘED cancel — finally starého jobu ho čte z jiného vlákna.
-        val previous: Interval? = intervals.remove(id)
+        val slot: Slot? = slots[id]
+        val previous: Interval? = slot?.active
+        if (slot != null) {
+            slot.active = null
+            if (slot.jobs.isEmpty()) slots.remove(id)
+        }
         if (!skipped) previous?.replaced?.set(true)
         previous?.job?.cancel(CancellationException(if (skipped) "Interval $id cancelled" else "Interval $id replaced"))
 
@@ -150,96 +162,94 @@ class IntervalScheduler<K : Any>(
             return
         }
 
-        val previousJobs: List<Job> = jobs[id]?.toList().orEmpty()
-        val interval = Interval(id, previousJobs)
+        val targetSlot = slots.getOrPut(id) { Slot() }
+        val interval = Interval(id, targetSlot.jobs.toList())
         // LAZY: job odstartuje až po zápisu do mapy — bleskově dokončený job by
         // jinak mohl přes invokeOnCompletion „odstranit" záznam dřív, než tam je.
         // Ve zrušeném scope (po shutdown) je ale job dokončený už teď — proto níže
         // nejdřív zápis, pak invokeOnCompletion (na dokončeném jobu proběhne hned).
         interval.job = scope.launch(CoroutineName("interval-$id"), start = CoroutineStart.LAZY) {
-            // Počkej na úplné doběhnutí všech předchozích jobů téhož id (včetně onEnd po cancel/skip/replace).
-            previousJobs.joinAll()
-            coroutineContext.ensureActive()
-            delayUntil(start)
-
-            val ready: Boolean = try {
-                if (end == null) {
-                    awaitReady()
-                    true
-                } else {
-                    awaitReadyBefore(end, awaitReady)
-                }
-            } catch (e: Throwable) {
-                coroutineContext.ensureActive()
-                logger.error("awaitReady of interval $id failed", e)
-                return@launch
-            }
-            if (!ready) {
-                logger.info("Interval {} skipped — not ready before its end {}", id, end)
-                return@launch
-            }
-
-            // Gate pro onEnd: voláme ho, jakmile onStart začal (i když pak selže — úklid rozběhnuté akce).
-            var attempted = false
-            var started = false
-            var ended = false
-            val self = coroutineContext.job
-            try {
-                // NonCancellable: uživatel může akci zrušit, zatímco start handler
-                // běží (spouští proces). Handler pak musí doběhnout a `started` se
-                // nastavit — jinak by withContext po doběhlém handleru vyhodil
-                // CancellationException, onEnd by se přeskočil a spuštěná akce
-                // by už nikdy nedostala cancel event (proces by běžel navždy).
-                withContext(NonCancellable) {
-                    if (self.isCancelled) return@withContext // zrušeno těsně před startem
-                    attempted = true
-                    // strop — zaseknutý handler by jinak blokoval cancel i replace téhož id navždy
-                    if (withTimeoutOrNull(callbackTimeout) { onStart(interval) } == null) {
-                        logger.error("onStart of interval {} timed out after {}", id, callbackTimeout)
-                        return@withContext
-                    }
-                    started = true
-                    interval.running.set(true)
-                }
-                if (!started) return@launch
-                logger.debug("Interval {}: onStart done", id)
-
-                if (end != null) delayUntil(end) else awaitCancellation()
-                ended = true
-            } catch (e: Throwable) {
-                coroutineContext.ensureActive() // propustí zrušení intervalu; TimeoutCancellationException z onStart zaloguje
-                logger.error("Interval $id failed", e)
-            } finally {
-                // NonCancellable: onEnd doběhne i při shutdownu. runCatching: chyba (i timeout)
-                // v onEnd se zaloguje, ale nepropaguje (neztratit původní cancel).
-                if (attempted) {
-                    val reason = when {
-                        !started -> EndReason.StartFailed
-                        ended -> EndReason.Ended
-                        interval.replaced.get() -> EndReason.Replaced
-                        shuttingDown.get() -> EndReason.Shutdown
-                        else -> EndReason.Cancelled
-                    }
-                    withContext(NonCancellable) {
-                        runCatching { withTimeout(callbackTimeout) { onEnd(reason) } }
-                            .onFailure { logger.error("onEnd of interval $id failed", it) }
-                    }
-                    logger.debug("Interval {}: onEnd({}) done", id, reason)
-                }
-            }
+            runInterval(interval, start, end, awaitReady, onStart, onEnd)
         }
 
-        intervals[id] = interval
-        jobs.getOrPut(id) { LinkedHashSet() } += interval.job
+        targetSlot.active = interval
+        targetSlot.jobs += interval.job
         interval.job.invokeOnCompletion {
-            intervals.remove(id, interval)
             synchronized(lock) {
-                val set = jobs[id] ?: return@synchronized
-                set.remove(interval.job)
-                if (set.isEmpty()) jobs.remove(id)
+                val current = slots[id] ?: return@synchronized
+                if (current.active === interval) current.active = null
+                current.jobs.remove(interval.job)
+                if (current.active == null && current.jobs.isEmpty()) slots.remove(id)
             }
         }
         interval.job.start()
+    }
+
+    private suspend fun runInterval(
+        interval: Interval,
+        start: LocalDateTime,
+        end: LocalDateTime?,
+        awaitReady: suspend () -> Unit,
+        onStart: suspend (IntervalHandle) -> Unit,
+        onEnd: suspend (EndReason) -> Unit,
+    ) {
+        val id = interval.id
+        // Počkej na úplné doběhnutí všech předchozích jobů téhož id (včetně onEnd po cancel/skip/replace).
+        interval.previousJobs.joinAll()
+        currentCoroutineContext().ensureActive()
+        delayUntil(start)
+
+        val ready = try {
+            awaitReadyBefore(end, awaitReady)
+        } catch (e: Throwable) {
+            currentCoroutineContext().ensureActive()
+            logger.error("awaitReady of interval $id failed", e)
+            return
+        }
+        if (!ready) {
+            logger.info("Interval {} skipped — not ready before its end {}", id, end)
+            return
+        }
+
+        // NonCancellable kolem onStart: cancel během běžícího start handleru nesmí přeskočit úklid v onEnd.
+        var reason: EndReason? = null
+        val self = currentCoroutineContext().job
+        try {
+            val started = withContext(NonCancellable) {
+                if (self.isCancelled) return@withContext false
+                reason = EndReason.StartFailed
+                // strop — zaseknutý handler by jinak blokoval cancel i replace téhož id navždy
+                if (withTimeoutOrNull(callbackTimeout) { onStart(interval) } == null) {
+                    logger.error("onStart of interval {} timed out after {}", id, callbackTimeout)
+                    return@withContext false
+                }
+                interval.running.set(true)
+                true
+            }
+            if (!started) return
+            reason = null
+            logger.debug("Interval {}: onStart done", id)
+
+            currentCoroutineContext().ensureActive()
+            if (end != null) delayUntil(end) else awaitCancellation()
+            reason = EndReason.Ended
+        } catch (e: Throwable) {
+            currentCoroutineContext().ensureActive() // propustí zrušení intervalu; TimeoutCancellationException z onStart zaloguje
+            logger.error("Interval $id failed", e)
+        } finally {
+            if (reason != null || interval.running.get()) {
+                val finalReason = reason ?: when {
+                    interval.replaced.get() -> EndReason.Replaced
+                    shuttingDown.get() -> EndReason.Shutdown
+                    else -> EndReason.Cancelled
+                }
+                withContext(NonCancellable) {
+                    runCatching { withTimeout(callbackTimeout) { onEnd(finalReason) } }
+                        .onFailure { logger.error("onEnd of interval $id failed", it) }
+                }
+                logger.debug("Interval {}: onEnd({}) done", id, finalReason)
+            }
+        }
     }
 
     /**
@@ -262,24 +272,28 @@ class IntervalScheduler<K : Any>(
 
     private fun removeAndCancel(id: K): List<Job>? {
         val (interval, pending) = synchronized(lock) {
-            val removed = intervals.remove(id) ?: return null
-            removed to jobs[id]?.toList().orEmpty()
+            val slot = slots[id] ?: return null
+            val removed = slot.active ?: return null
+            slot.active = null
+            val snapshot = slot.jobs.toList()
+            if (snapshot.isEmpty()) slots.remove(id)
+            removed to snapshot
         }
         interval.job.cancel(CancellationException("Interval $id cancelled"))
         return pending
     }
 
     /** `true` pokud je interval naplánován nebo běží. Pro replace/cancel nepoužívej (race) — volej rovnou [schedule]/[cancel]. */
-    fun isActive(id: K): Boolean = intervals[id]?.job?.isActive == true
+    fun isActive(id: K): Boolean = synchronized(lock) { slots[id]?.active?.job?.isActive == true }
 
     /** Snapshot id všech naplánovaných intervalů (včetně čekajících na svůj start). */
-    fun activeIds(): Set<K> = intervals.keys.toSet()
+    fun activeIds(): Set<K> = synchronized(lock) { slots.filterValues { it.active != null }.keys.toSet() }
 
     /**
      * Snapshot id intervalů, jejichž `onStart` už proběhl (skutečně běží).
      * Na rozdíl od [activeIds] sem nepatří ty čekající na budoucí start.
      */
-    fun runningIds(): Set<K> = intervals.filterValues { it.running.get() }.keys
+    fun runningIds(): Set<K> = synchronized(lock) { slots.filterValues { it.active?.running?.get() == true }.keys.toSet() }
 
     /**
      * Zruší scope → všechny intervaly (u `@Bean` ho Spring volá při zániku kontextu) a blokuje, dokud jejich
@@ -287,7 +301,7 @@ class IntervalScheduler<K : Any>(
      * Nevolat z callbacku intervalu — čekal by sám na sebe až do limitu.
      */
     fun shutdown() {
-        logger.info("Shutting down IntervalScheduler — cancelling {} intervals", intervals.size)
+        logger.info("Shutting down IntervalScheduler — cancelling {} intervals", activeIds().size)
         val job = scope.coroutineContext.job
         shuttingDown.set(true)
         job.cancel(CancellationException("IntervalScheduler shutdown"))
@@ -308,17 +322,26 @@ class IntervalScheduler<K : Any>(
         }
     }
 
-    /** Čeká na [awaitReady] nejvýš do [end]; false = nestihlo se (awaitReady se zruší). */
-    private suspend fun awaitReadyBefore(end: LocalDateTime, awaitReady: suspend () -> Unit): Boolean = coroutineScope {
-        val ready = async { awaitReady() }
-        val deadline = end.toInstant()
-        var millis = millisUntil(deadline)
-        while (millis > 0) {
-            if (withTimeoutOrNull(millis.milliseconds.coerceAtMost(clockCheck)) { ready.await() } != null) return@coroutineScope true
-            millis = millisUntil(deadline)
+    /** Čeká na [awaitReady] nejvýš do [end] (null = bez limitu); false = nestihlo se. */
+    private suspend fun awaitReadyBefore(end: LocalDateTime?, awaitReady: suspend () -> Unit): Boolean {
+        if (end == null) {
+            awaitReady()
+            return true
         }
-        ready.cancel()
-        false
+        if (millisUntil(end.toInstant()) <= 0) return false
+        return coroutineScope {
+            val ready = async { awaitReady() }
+            val timer = async { delayUntil(end) }
+            try {
+                select {
+                    ready.onAwait { true }
+                    timer.onAwait { false }
+                }
+            } finally {
+                ready.cancel()
+                timer.cancel()
+            }
+        }
     }
 
     /** Lokální čas v zóně [clock] → okamžik; v mezeře přechodu letního času se posune dopředu. */
