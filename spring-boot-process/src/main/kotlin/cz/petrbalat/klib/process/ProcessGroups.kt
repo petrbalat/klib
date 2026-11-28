@@ -15,9 +15,8 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * Háčky registru — restart a vzdání se watchdogu procesu některé skupiny. Volají se synchronně z vlákna watchdogu
- * a po [ProcessGroup.stop] už ne. [gaveUp] smí skupinu zastavit (i přes `runBlocking`); jinak nesmí dlouho
- * blokovat — zdržel by restart.
+ * Háčky registru — restart a vzdání se watchdogu procesu některé skupiny. Doručují se sekvenčně mimo watchdog
+ * a po [ProcessGroup.stop] už ne. Callback smí skupinu zastavit (i synchronně přes `runBlocking`).
  */
 interface ProcessGroupsListener {
     fun restarting(group: ProcessGroup, name: String, restarting: ProcessState.Restarting) {}

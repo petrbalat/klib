@@ -17,12 +17,12 @@ class GroupProcessBuilder internal constructor(private val group: ProcessGroup) 
         outputResolver = { resolvedName -> ProcessOutput.ToFile(group.logFile(fileName ?: resolvedName), maxBytes) }
     }
 
-    /** synchronně z vlákna watchdogu před restartem; nesmí dlouho blokovat */
+    /** doručuje se sekvenčně mimo watchdog; smí skupinu zastavit (i přes `runBlocking`) */
     fun onRestarting(block: (ProcessState.Restarting) -> Unit) {
         restartingHooks += block
     }
 
-    /** synchronně z vlákna watchdogu; smí skupinu zastavit (i přes `runBlocking`) */
+    /** doručuje se sekvenčně mimo watchdog; smí skupinu zastavit (i přes `runBlocking`) */
     fun onGaveUp(block: (GiveUp) -> Unit) {
         gaveUpHooks += block
     }

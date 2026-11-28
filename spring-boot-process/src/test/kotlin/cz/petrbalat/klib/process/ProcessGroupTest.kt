@@ -426,6 +426,32 @@ class ProcessGroupTest {
         group.stop()
     }
 
+    @Test
+    @RequiresPidNamespace
+    fun `stop z onRestarting přes withContext na jiném vlákně neuvázne a počká na zastavení`() {
+        val group = group()
+        val hookDone = CompletableFuture<Unit>()
+        lateinit var process: ManagedProcess
+        process = group.start("crasher") {
+            command("sh", "-c", "exit 1")
+            restart { delay = 10.seconds }
+            onRestarting {
+                runBlocking(Dispatchers.IO) { group.stop() }
+                assertTrue(group.isStopped)
+                assertEquals(listOf("12-3"), stopped)
+                hookDone.complete(Unit)
+            }
+        }
+
+        try {
+            hookDone.get(5, TimeUnit.SECONDS)
+            assertFalse(process.isAlive)
+            assertEquals(ProcessState.Stopped, process.state.value)
+        } finally {
+            if (!hookDone.isDone) process.process?.destroyForcibly()
+        }
+    }
+
     private companion object {
         const val RACE_ROUNDS = 100
     }

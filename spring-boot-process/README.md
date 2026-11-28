@@ -8,8 +8,7 @@ Správa externích procesů (přehrávače, Chromium, LibreOffice…) pro Spring
   PID namespace, který se při stopu ukončí (SIGTERM → `gracefulStop` → SIGKILL; `Duration.ZERO` = rovnou SIGKILL), rotace logu,
   `state: StateFlow<ProcessState>`. Nepoužívaný stdin se při startu uzavře, proces dostane EOF.
 - **`ProcessGroup`** — procesy jedné jednotky práce. Název procesu je ve skupině klíčem. `stop()` zastaví navázané
-  cykly a vlastní PID namespaces. `stop()` z callbacku `Restarting` nečeká sám na watchdog; úklid doběhne po návratu
-  z callbacku.
+  cykly a vlastní PID namespaces; lze ho volat i z callbacků `onRestarting` a `onGaveUp`.
 - **`ProcessGroups`** — továrna a registr skupin (`withGroup`, `create`, `find`), pojistka `close()`. Ve Spring Bootu
   bean z autokonfigurace, který publikuje `ProcessRestartedEvent`
   a `ProcessGaveUpEvent` (s Micrometerem z nich počítadla `klib.process.restarts` / `klib.process.gave_up`); bez Springu
@@ -101,7 +100,7 @@ suspend fun play(action: Action) = processGroups.withGroup("action-${action.id}"
         env("DISPLAY", ":0")
         logToFile()                                  // <logs-directory>/chromium.log
         restart { maxRestarts = 10 }                 // úprava výchozí politiky z klib.process.restart.*
-        onGaveUp { showErrorScreen(action, it) }     // z vlákna watchdogu; smí skupinu zastavit
+        onGaveUp { showErrorScreen(action, it) }     // mimo watchdog; smí skupinu zastavit
     }
     playCycle("slides-${action.id}") {               // běží, dokud se akce nezruší nebo skupina nezastaví
         playlist.load(action).map { item ->

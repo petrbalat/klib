@@ -1,5 +1,6 @@
 package cz.petrbalat.klib.process
 
+import cz.petrbalat.klib.jdk.virtualThreadDispatcher
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -7,6 +8,7 @@ import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,6 +16,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.slf4j.LoggerFactory
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -60,11 +63,16 @@ class ProcessGroup internal constructor(
     private val listener: ProcessGroupListener,
 ) {
 
+    private val logger = LoggerFactory.getLogger(javaClass)
+
     /** podle [ManagedProcess.name] — proces po GaveUp / stop nahradí nový stejného názvu */
     private val processes = ConcurrentHashMap<String, ManagedProcess>()
 
     /** práce navázaná na skupinu (cykly segmentů, jednorázové příkazy) — stop() ji zruší a počká na její konec */
     private val attached: MutableSet<Job> = ConcurrentHashMap.newKeySet()
+
+    // FIFO doručení callbacků mimo vlákno watchdogu — stop() z listenerů tak nečeká sám na sebe
+    private val notifier = CoroutineScope(SupervisorJob() + virtualThreadDispatcher.limitedParallelism(1))
 
     // start (včetně forku) vs. přepnutí isStopped — stop() uprostřed startu by našel proces bez watchdogu a nezastavil ho
     private val lock = Any()
@@ -114,18 +122,19 @@ class ProcessGroup internal constructor(
         lateinit var process: ManagedProcess
         process = ManagedProcess(spec, scope) { s ->
             // nahrazený proces (doběhnutý finally po stop) stav nového nepřepíše
-            if (processes[name] === process) inCallback(s) {
+            if (processes[name] === process) {
                 _state.update { it + (name to s) }
-                // po stop() skupiny se nehlásí — instance už neběží
-                if (!isStopped) when (s) {
-                    is ProcessState.Restarting -> {
+                when (s) {
+                    is ProcessState.Restarting -> notify {
                         listener.restarted(this, name, s)
                         hooks.restarting(s)
                     }
                     is ProcessState.GaveUp -> {
                         val giveUp = GiveUp(process.spec, s.restarts)
-                        listener.gaveUp(this, giveUp)
-                        hooks.gaveUp(giveUp)
+                        notify {
+                            listener.gaveUp(this, giveUp)
+                            hooks.gaveUp(giveUp)
+                        }
                     }
                     else -> {}
                 }
@@ -161,11 +170,9 @@ class ProcessGroup internal constructor(
     /**
      * Stop navázaných cyklů a všech spuštěných procesů. Doběhne i ve
      * zrušené korutině (úklid ve `finally` jobu akce). Opakované volání se vrátí, až první stop doběhne (i souběžné
-     * se zastavením po konci scope) — kromě volání zevnitř skupiny, viz [awaitStopped].
+     * se zastavením po konci scope) — kromě volání zevnitř navázaného cyklu, viz [awaitStopped].
      */
     suspend fun stop() {
-        val fromRestartingCallback: Boolean =
-            callbackGroup.get() === this && callbackState.get() is ProcessState.Restarting
         // počká na rozběhnutý start() — po zámku už každý spuštěný proces má watchdog a další start selže
         val first: Boolean = synchronized(lock) {
             if (isStopped) {
@@ -176,11 +183,6 @@ class ProcessGroup internal constructor(
             }
         }
         if (!first) return awaitStopped()
-        if (fromRestartingCallback) {
-            // zastavení joinuje watchdog, jehož callback právě běží na této niti
-            CoroutineScope(Dispatchers.IO).launch { stopFirst() }
-            return
-        }
         stopFirst()
     }
 
@@ -208,34 +210,18 @@ class ProcessGroup internal constructor(
 
     /**
      * Souběžný stop počká na první — jinak by se volající vrátil s běžícími procesy. Nečeká zevnitř
-     * skupiny, čekal by sám na sebe: z callbacku watchdogu (první stop joinuje watchdog, např. při Restarting)
-     * ani z navázaného cyklu (první stop joinuje cyklus, např. z whilePlaying).
+     * navázaného cyklu (první stop joinuje cyklus, např. z whilePlaying), čekal by sám na sebe.
      */
     private suspend fun awaitStopped() {
-        if (callbackGroup.get() === this || currentCoroutineContext()[GroupWork]?.group === this) return
+        if (currentCoroutineContext()[GroupWork]?.group === this) return
         withContext(NonCancellable) { stopCompleted.await() }
     }
 
-    /** callbacky procesu (listener registru, háčky DSL) — stop() z nich (i přes runBlocking) pozná, že je zevnitř */
-    private inline fun inCallback(state: ProcessState, block: () -> Unit) {
-        val previousGroup = callbackGroup.get()
-        val previousState = callbackState.get()
-        callbackGroup.set(this)
-        callbackState.set(state)
-        try {
-            block()
-        } finally {
-            callbackState.set(previousState)
-            callbackGroup.set(previousGroup)
+    private fun notify(block: () -> Unit) {
+        notifier.launch {
+            if (!isStopped) runCatching(block).onFailure { logger.error("Listener of process group $id failed", it) }
         }
     }
 
     override fun toString(): String = "ProcessGroup($id)"
-
-    private companion object {
-        /** skupina, jejíž callback právě běží na tomto vlákně (vlákno watchdogu) */
-        val callbackGroup = ThreadLocal<ProcessGroup?>()
-        /** stav, jehož callback právě běží; jen Restarting potřebuje odložit první stop kvůli joinu watchdogu */
-        val callbackState = ThreadLocal<ProcessState?>()
-    }
 }

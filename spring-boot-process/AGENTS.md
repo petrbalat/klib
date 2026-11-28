@@ -76,12 +76,12 @@ i nový `start()`; `start()` běžícího procesu vyhodí `IllegalStateException
 
 `ManagedProcess` má jediný háček `onStateChange` (parametr konstruktoru); `setState` ho volá synchronně **před**
 zápisem do `StateFlow` (nikdy pod zámkem) — kdo čeká na stav procesu, vidí už aktualizovaný stav skupiny. Řetěz:
-`ManagedProcess` → `ProcessGroup` (mapa stavů; z `Restarting` / `GaveUp` odvodí `restarted` / `gaveUp` s `GiveUp`
-internal `ProcessGroupListener`u, pak háčky procesu z DSL `onRestarting` / `onGaveUp`) → `ProcessGroups`
-(`ProcessGroupsListener`; ve Springu `ProcessEventPublisher` → `publishEvent`). Eventy se publikují z vlákna watchdogu
-(výjimečně z vlákna `start()`, pokud by proces skončil dřív, než watchdog poprvé suspenduje — `UNDISPATCHED`) a po
-`ProcessGroup.stop()` už ne. Listener smí skupinu synchronně zastavit — příznak `gaveUp` se nastaví dřív než stav,
-takže `ManagedProcess.stop()` watchdog jen zruší a nečeká na něj (jinak deadlock: čekal by sám na sebe).
+`ManagedProcess` → `ProcessGroup` (synchronně aktualizuje mapu stavů; `Restarting` / `GaveUp` pak předá sekvenčně přes
+FIFO notifikátor na virtuálním vlákně mimo watchdog → internal `ProcessGroupListener`, pak háčky procesu z DSL
+`onRestarting` / `onGaveUp`) → `ProcessGroups` (`ProcessGroupsListener`; ve Springu `ProcessEventPublisher` → `publishEvent`).
+Po `ProcessGroup.stop()` se notifikace už nevolají. Protože notifikátor běží mimo watchdog, `group.stop()` odkudkoli
+mimo navázaný cyklus normálně počká na úplné zastavení bez `ThreadLocal`. (`ManagedProcess.onStateChange` stále běží
+na watchdogu, proto si `ManagedProcess.Run.stop()` nechává větev `if (gaveUp) job.cancel()`.)
 
 ### Vypnutí kontextu
 `ProcessGroups` je `AutoCloseable` — Spring volá odvozenou destroy metodu `close()` (stejné pořadí jako
