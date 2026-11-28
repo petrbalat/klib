@@ -1,5 +1,6 @@
 package cz.petrbalat.klib.process.cycle
 
+import cz.petrbalat.klib.jdk.virtualThreadDispatcher
 import cz.petrbalat.klib.process.CommonProcessBuilder
 import cz.petrbalat.klib.process.GroupWork
 import cz.petrbalat.klib.process.ManagedProcess
@@ -15,6 +16,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -133,13 +135,7 @@ class SegmentCyclePlayer(
     private suspend fun play(emptyRetry: Duration, segments: suspend () -> List<Segment>) {
         while (currentCoroutineContext().isActive) {
             // chyba provideru (I/O na síťovém mountu) cyklus nezabije — jako prázdný výsledek
-            val list: List<Segment> = try {
-                detached { segments() }
-            } catch (e: Throwable) {
-                currentCoroutineContext().ensureActive()
-                logger.error("Loading segments failed", e)
-                emptyList()
-            }
+            val list: List<Segment> = runSafely("Loading segments failed", emptyList()) { detached { segments() } }
             if (list.isEmpty()) {
                 logger.warn("No segments to play — retrying in {}", emptyRetry)
                 delay(emptyRetry)
@@ -147,14 +143,12 @@ class SegmentCyclePlayer(
             }
             for (segment in list) {
                 if (!currentCoroutineContext().isActive) break
-                try {
+                // vadný segment (chybějící binárka) nesmí cyklus shodit ani roztočit naprázdno
+                val ok = runSafely("Playing segment failed", false) {
                     playSegment(segment)
-                } catch (e: Throwable) {
-                    currentCoroutineContext().ensureActive()
-                    // vadný segment (chybějící binárka) nesmí cyklus shodit ani roztočit naprázdno
-                    logger.error("Playing segment failed", e)
-                    delay(minSegment)
+                    true
                 }
+                if (!ok) delay(minSegment)
             }
         }
     }
@@ -165,12 +159,7 @@ class SegmentCyclePlayer(
             logger.warn("Segment duration {} — using minimum {}", segment.duration, minSegment)
         }
 
-        try {
-            detached { segment.prepare() }
-        } catch (e: Throwable) {
-            currentCoroutineContext().ensureActive()
-            logger.error("Segment prepare failed", e)
-        }
+        runSafely("Segment prepare failed", Unit) { detached { segment.prepare() } }
 
         val startedAt = TimeSource.Monotonic.markNow()
         // coroutineScope → watchdog i souběžná akce jsou děti cyklu, zrušení cyklu je zruší taky
@@ -181,7 +170,9 @@ class SegmentCyclePlayer(
             )
             val process = ManagedProcess(spec, this).apply { start() }
             _nowPlaying.value = NowPlaying(segment, process, startedAt)
-            val side: Job? = segment.whilePlaying?.let { action -> launch { runSide(action) } }
+            val side: Job? = segment.whilePlaying?.let { action ->
+                launch { runSafely("Segment side action failed", Unit) { action() } }
+            }
             try {
                 // spadlý proces (RestartPolicy.NEVER → GaveUp) segment ukončí dřív — jinak by obrazovka zůstala prázdná
                 val crashed = withTimeoutOrNull(duration) { process.state.first { it is ProcessState.GaveUp } } != null
@@ -200,13 +191,12 @@ class SegmentCyclePlayer(
         }
     }
 
-    private suspend fun runSide(action: suspend () -> Unit) {
-        try {
-            action()
-        } catch (e: Throwable) {
-            currentCoroutineContext().ensureActive()
-            logger.error("Segment side action failed", e)
-        }
+    private suspend inline fun <T> runSafely(failureMessage: String, default: T, block: () -> T): T = try {
+        block()
+    } catch (e: Throwable) {
+        currentCoroutineContext().ensureActive()
+        logger.error(failureMessage, e)
+        default
     }
 
     /**
@@ -214,7 +204,7 @@ class SegmentCyclePlayer(
      * přerušit; bez toho by [stop] (a přepnutí akce) čekal, dokud mount neodpoví.
      */
     private suspend fun <T> detached(block: suspend () -> T): T {
-        val task: Deferred<T> = CoroutineScope(Dispatchers.IO).async { block() }
+        val task: Deferred<T> = detachedScope.async { block() }
         try {
             return task.await()
         } finally {
@@ -243,3 +233,6 @@ suspend fun ProcessGroup.playCycle(
     val group = this
     coroutineScope { SegmentCyclePlayer(this, minSegment, group).start(name, emptyRetry, segments) }
 }
+
+/** Sdílený scope pro blokující I/O (CIFS/NFS mounty) — neblokuje omezený pool Dispatchers.IO. */
+private val detachedScope = CoroutineScope(SupervisorJob() + virtualThreadDispatcher)
