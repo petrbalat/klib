@@ -65,7 +65,13 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
     /** null = pracovní adresář JVM */
     var workingDirectory: File? = null
 
-    open var output: ProcessOutput = ProcessOutput.Discard
+    protected var outputResolver: (String) -> ProcessOutput = { ProcessOutput.Discard }
+
+    var output: ProcessOutput
+        get() = outputResolver(name.orEmpty())
+        set(value) {
+            outputResolver = { value }
+        }
 
     /** SIGTERM → čekání → SIGKILL */
     var gracefulStop: Duration = gracefulStop
@@ -96,12 +102,13 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
 
     internal fun spec(restart: RestartPolicy): ProcessSpec {
         val command = checkNotNull(command) { "command is not set" }
+        val resolvedName = name ?: defaultName(command)
         return ProcessSpec(
             command = command,
-            name = name ?: defaultName(command),
+            name = resolvedName,
             environment = environment.toMap(),
             workingDirectory = workingDirectory,
-            output = output,
+            output = outputResolver(resolvedName),
             restart = restart,
             gracefulStop = gracefulStop,
         )
@@ -122,7 +129,7 @@ open class ProcessSpecBuilder internal constructor(defaults: ProcessDefaults) : 
         restart = RestartPolicy.NEVER
     }
 
-    internal open fun build(): ProcessSpec = spec(restart)
+    internal fun build(): ProcessSpec = spec(restart)
 }
 
 @ProcessDsl

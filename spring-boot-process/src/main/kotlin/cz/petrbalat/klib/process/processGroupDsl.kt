@@ -9,24 +9,12 @@ import kotlin.time.Duration.Companion.seconds
 /** Proces skupiny — k popisu přidává log v `klib.process.logs-directory` a háčky restartu / vzdání se. */
 @ProcessDsl
 class GroupProcessBuilder internal constructor(private val group: ProcessGroup) : ProcessSpecBuilder(group.defaults) {
-    private var logToFile = false
-    private var logFileName: String? = null
-    private var logMaxBytes = ProcessOutput.ToFile.DEFAULT_MAX_BYTES
     private val restartingHooks = mutableListOf<(ProcessState.Restarting) -> Unit>()
     private val gaveUpHooks = mutableListOf<(GiveUp) -> Unit>()
 
-    override var output: ProcessOutput
-        get() = super.output
-        set(value) {
-            logToFile = false
-            super.output = value
-        }
-
     /** `<logs-directory>/<fileName ?: name>.log` ([ProcessGroup.logFile]); název se vyhodnotí až při spuštění */
     fun logToFile(fileName: String? = null, maxBytes: Long = ProcessOutput.ToFile.DEFAULT_MAX_BYTES) {
-        logToFile = true
-        logFileName = fileName
-        logMaxBytes = maxBytes
+        outputResolver = { resolvedName -> ProcessOutput.ToFile(group.logFile(fileName ?: resolvedName), maxBytes) }
     }
 
     /** synchronně z vlákna watchdogu před restartem; nesmí dlouho blokovat */
@@ -37,12 +25,6 @@ class GroupProcessBuilder internal constructor(private val group: ProcessGroup) 
     /** synchronně z vlákna watchdogu; smí skupinu zastavit (i přes `runBlocking`) */
     fun onGaveUp(block: (GiveUp) -> Unit) {
         gaveUpHooks += block
-    }
-
-    override fun build(): ProcessSpec {
-        val spec = super.build()
-        if (!logToFile) return spec
-        return spec.copy(output = ProcessOutput.ToFile(group.logFile(logFileName ?: spec.name), logMaxBytes))
     }
 
     internal fun hooks() = ProcessHooks(
