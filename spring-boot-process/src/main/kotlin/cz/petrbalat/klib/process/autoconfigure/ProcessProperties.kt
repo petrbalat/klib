@@ -1,7 +1,7 @@
 package cz.petrbalat.klib.process.autoconfigure
 
-import cz.petrbalat.klib.process.ProcessDefaults
-import cz.petrbalat.klib.process.RestartPolicy
+import cz.petrbalat.klib.process.internal.ProcessDefaults
+import cz.petrbalat.klib.process.internal.RestartPolicy
 import org.springframework.boot.context.properties.ConfigurationProperties
 import java.io.File
 import java.time.Duration
@@ -9,7 +9,7 @@ import kotlin.time.toKotlinDuration
 
 /** `klib.process.*` — java.time.Duration kvůli bindingu (`5s`, `2m`). */
 @ConfigurationProperties("klib.process")
-data class ProcessProperties(
+internal data class ProcessProperties(
     /** povinné — vlastník událostí a metrik, např. "cdc-client" */
     val owner: String,
     val logsDirectory: File? = null,

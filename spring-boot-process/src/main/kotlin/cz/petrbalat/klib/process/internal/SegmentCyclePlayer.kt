@@ -1,14 +1,9 @@
-package cz.petrbalat.klib.process.cycle
+package cz.petrbalat.klib.process.internal
 
 import cz.petrbalat.klib.jdk.virtualThreadDispatcher
-import cz.petrbalat.klib.process.CommonProcessBuilder
-import cz.petrbalat.klib.process.GroupWork
-import cz.petrbalat.klib.process.ManagedProcess
-import cz.petrbalat.klib.process.ProcessDsl
-import cz.petrbalat.klib.process.ProcessGroup
-import cz.petrbalat.klib.process.ProcessSpec
+import cz.petrbalat.klib.process.ProcessCycle
 import cz.petrbalat.klib.process.ProcessState
-import cz.petrbalat.klib.process.RestartPolicy
+import cz.petrbalat.klib.process.Segment
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -38,46 +33,10 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
-/**
- * Jeden segment cyklu: externí proces + jeho délka + volitelná souběžná akce (stránkování, autentizace) běžící po dobu
- * segmentu. Neměnný popis — provider může každý cyklus vracet tytéž instance; co hraje, je v [SegmentCyclePlayer.nowPlaying].
- */
-class Segment(
-    val duration: Duration,
-    /** [ProcessSpec.restart] se nepoužije — životní cyklus řídí cyklus, ne watchdog ([RestartPolicy.NEVER]) */
-    val spec: ProcessSpec,
-    /** příprava před startem (touch souborů, úklid lock souborů); smí blokovat — zrušení cyklu na ni nečeká */
-    val prepare: () -> Unit = {},
-    /** běží paralelně po dobu segmentu, na konci se zruší */
-    val whilePlaying: (suspend () -> Unit)? = null,
-)
-
 /** Právě přehrávaný segment a jeho proces. */
-class NowPlaying(val segment: Segment, val process: ManagedProcess, val startedAt: TimeMark) {
+internal class NowPlaying(val segment: Segment, val process: DefaultManagedProcess, val startedAt: TimeMark) {
     override fun toString(): String = "NowPlaying(${process.spec.name}, ${process.state.value})"
 }
-
-/** Segment v DSL — popis procesu (bez restartu) + [prepare] a [whilePlaying]. */
-@ProcessDsl
-class SegmentBuilder internal constructor() : CommonProcessBuilder(gracefulStop = 5.seconds) {
-    private var prepare: () -> Unit = {}
-    private var whilePlaying: (suspend () -> Unit)? = null
-
-    /** příprava před startem; smí blokovat — zrušení cyklu na ni nečeká */
-    fun prepare(block: () -> Unit) {
-        prepare = block
-    }
-
-    /** běží paralelně po dobu segmentu, na konci se zruší */
-    fun whilePlaying(block: suspend () -> Unit) {
-        whilePlaying = block
-    }
-
-    internal fun build(duration: Duration) = Segment(duration, spec(RestartPolicy.NEVER), prepare, whilePlaying)
-}
-
-/** `segment(30.seconds) { command("mpv", "--fs", file.path); prepare { … }; whilePlaying { … } }` */
-fun segment(duration: Duration, block: SegmentBuilder.() -> Unit): Segment = SegmentBuilder().apply(block).build(duration)
 
 /**
  * Cyklické přehrávání segmentů („proces na N sekund, pak další“).
@@ -88,10 +47,10 @@ fun segment(duration: Duration, block: SegmentBuilder.() -> Unit): Segment = Seg
  *  - Spadlý proces segment ukončí dřív (nejdřív po `minSegment`) — další segment přijde hned, ne po celé délce.
  *  - Ukončení = [stop] → `finally` v cyklu zastaví běžící proces.
  *  - Cyklus běží ve [scope] — jeho zrušení zruší i cyklus.
- *  - S [group] [ProcessGroup.stop] cyklus zruší a počká na něj — po zastavení
+ *  - S [group] [DefaultProcessGroup.stop] cyklus zruší a počká na něj — po zastavení
  *    skupiny už další segment nezačne.
  */
-class SegmentCyclePlayer(
+internal class SegmentCyclePlayer(
     private val scope: CoroutineScope,
     /**
      * Minimální délka segmentu — pojistka proti nulovým délkám (chybějící soubory),
@@ -99,8 +58,8 @@ class SegmentCyclePlayer(
      */
     private val minSegment: Duration = 5.seconds,
     /** skupina, jejíž stop cyklus ukončí; null = samostatný cyklus */
-    private val group: ProcessGroup? = null,
-) {
+    private val group: DefaultProcessGroup? = null,
+) : ProcessCycle {
 
     private val logger = LoggerFactory.getLogger(javaClass)
 
@@ -168,7 +127,7 @@ class SegmentCyclePlayer(
             val spec = segment.spec.copy(
                 restart = RestartPolicy.NEVER,
             )
-            val process = ManagedProcess(spec, this).apply { start() }
+            val process = DefaultManagedProcess(spec, this).apply { start() }
             _nowPlaying.value = NowPlaying(segment, process, startedAt)
             val side: Job? = segment.whilePlaying?.let { action ->
                 launch { runSafely("Segment side action failed", Unit) { action() } }
@@ -213,25 +172,10 @@ class SegmentCyclePlayer(
     }
 
     /** Zruší cyklus a počká na jeho doběhnutí (`finally` zastaví běžící segment). */
-    suspend fun stop() {
+    override suspend fun stop() {
         // bez nulování — souběžný start() by nový cyklus nechal nezastavitelný; dokončený job start nebrání
         cycleJob?.cancelAndJoin()
     }
-}
-
-/**
- * Cyklus segmentů skupiny v aktuální korutině — běží, dokud ji nikdo nezruší nebo se nezastaví skupina (pak se vrátí).
- * [ProcessGroup.stop] cyklus nejdřív zruší a počká na něj, takže po zastavení skupiny
- * už další segment nezačne. Kdo potřebuje [SegmentCyclePlayer.nowPlaying], vytvoří přehrávač se `group` sám.
- */
-suspend fun ProcessGroup.playCycle(
-    name: String,
-    minSegment: Duration = 5.seconds,
-    emptyRetry: Duration = 30.seconds,
-    segments: suspend () -> List<Segment>,
-) {
-    val group = this
-    coroutineScope { SegmentCyclePlayer(this, minSegment, group).start(name, emptyRetry, segments) }
 }
 
 /** Sdílený scope pro blokující I/O (CIFS/NFS mounty) — neblokuje omezený pool Dispatchers.IO. */

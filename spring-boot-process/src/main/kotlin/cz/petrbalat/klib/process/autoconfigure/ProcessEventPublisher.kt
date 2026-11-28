@@ -1,9 +1,11 @@
 package cz.petrbalat.klib.process.autoconfigure
 
 import cz.petrbalat.klib.process.GiveUp
+import cz.petrbalat.klib.process.ProcessGaveUpEvent
 import cz.petrbalat.klib.process.ProcessGroup
-import cz.petrbalat.klib.process.ProcessGroupsListener
+import cz.petrbalat.klib.process.ProcessRestartedEvent
 import cz.petrbalat.klib.process.ProcessState
+import cz.petrbalat.klib.process.internal.ProcessGroupsListener
 import org.springframework.context.ApplicationEventPublisher
 
 /** Restart a vzdání se watchdogu jako Spring eventy [ProcessRestartedEvent] / [ProcessGaveUpEvent]. */

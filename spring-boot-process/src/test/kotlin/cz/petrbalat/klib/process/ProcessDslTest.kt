@@ -1,5 +1,9 @@
 package cz.petrbalat.klib.process
 
+import cz.petrbalat.klib.process.internal.DefaultManagedProcess
+import cz.petrbalat.klib.process.internal.DefaultProcessGroup
+import cz.petrbalat.klib.process.internal.ProcessOutput
+import cz.petrbalat.klib.process.internal.RestartPolicy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -91,15 +95,16 @@ class ProcessDslTest {
     @Test
     @RequiresPidNamespace
     fun `start ve skupině dosadí výchozí hodnoty skupiny a log podle názvu`() = runBlocking {
-        val group = groups.create("g-1", scope)
+        val group = groups.group("g-1", scope)
         try {
             val process = group.start { command("sleep", "10"); logToFile() }
 
-            assertEquals("sleep", process.spec.name)
-            assertEquals(RestartPolicy(maxRestarts = 3, delay = 10.milliseconds), process.spec.restart)
-            assertEquals(1.seconds, process.spec.gracefulStop)
-            assertEquals(ProcessOutput.ToFile(File(logs, "sleep.log")), process.spec.output)
-            assertTrue(process.spec.environment.isEmpty())
+            assertEquals("sleep", process.name)
+            val spec = (process as DefaultManagedProcess).spec
+            assertEquals(RestartPolicy(maxRestarts = 3, delay = 10.milliseconds), spec.restart)
+            assertEquals(1.seconds, spec.gracefulStop)
+            assertEquals(ProcessOutput.ToFile(File(logs, "sleep.log")), spec.output)
+            assertTrue(spec.environment.isEmpty())
         } finally {
             group.stop()
         }
@@ -108,7 +113,7 @@ class ProcessDslTest {
     @Test
     @RequiresPidNamespace
     fun `onGaveUp procesu i registru dostanou vzdání se`() = runBlocking {
-        val group = groups.create("g-2", scope)
+        val group = groups.group("g-2", scope)
         val processGaveUp = CompletableDeferred<GiveUp>()
         group.start("player") {
             command("sh", "-c", "exit 1")
@@ -157,7 +162,7 @@ class ProcessDslTest {
     @RequiresPidNamespace
     fun `withGroup počká na dobíhající skupinu se stejným id`() = runBlocking {
         // předchozí běh akce ještě zastavuje proces, který ignoruje SIGTERM (gracefulStop 1 s)
-        val previous = groups.create("action-42", scope)
+        val previous = groups.group("action-42", scope)
         previous.start { command("sh", fixture("ignore-term.sh")) }
         val stopping = scope.launch { previous.stop() }
         waitUntil { previous.isStopped }
@@ -176,7 +181,10 @@ class ProcessDslTest {
                 command("sleep", "10")
                 restart { stableRun = 1.minutes }
             }
-            assertEquals(RestartPolicy(maxRestarts = 3, delay = 10.milliseconds, stableRun = 1.minutes), process.spec.restart)
+            assertEquals(
+                RestartPolicy(maxRestarts = 3, delay = 10.milliseconds, stableRun = 1.minutes),
+                (process as DefaultManagedProcess).spec.restart,
+            )
         }
     }
 
@@ -190,24 +198,24 @@ class ProcessDslTest {
 
     @Test
     fun `output a logTo po logToFile přepíšou výstup procesu skupiny`() {
-        val group = groups.create("dsl-output", scope)
+        val group = groups.group("dsl-output", scope) as DefaultProcessGroup
         val custom = File(logs, "custom.log")
         try {
-            val discarded = GroupProcessBuilder(group).apply {
+            val discarded = GroupProcessBuilder(group.defaults.logsDirectory, group.defaults).apply {
                 command("true")
                 logToFile()
-                output = ProcessOutput.Discard
+                discardOutput()
             }.build()
             assertEquals(ProcessOutput.Discard, discarded.output)
 
-            val customLogged = GroupProcessBuilder(group).apply {
+            val customLogged = GroupProcessBuilder(group.defaults.logsDirectory, group.defaults).apply {
                 command("true")
                 logToFile()
                 logTo(custom)
             }.build()
             assertEquals(ProcessOutput.ToFile(custom), customLogged.output)
 
-            val groupLogged = GroupProcessBuilder(group).apply {
+            val groupLogged = GroupProcessBuilder(group.defaults.logsDirectory, group.defaults).apply {
                 command("true")
                 logTo(custom)
                 logToFile("override")
@@ -216,5 +224,33 @@ class ProcessDslTest {
         } finally {
             runBlocking { group.stop() }
         }
+    }
+
+    @Test
+    fun `group při výjimce v bloku skupinu zastaví a nezanechá ji v registru`() {
+        assertFailsWith<IllegalStateException> {
+            groups.group("rollback-1", scope) {
+                error("selhání")
+            }
+        }
+        assertNull(groups.find("rollback-1"))
+        assertTrue(groups.groups.value.isEmpty())
+    }
+
+    @Test
+    @RequiresPidNamespace
+    fun `replaceGroup zastaví předchozí skupinu téhož id a založí novou`() = runBlocking {
+        val first = groups.group("rep-1", scope) {
+            start("first") { command("sleep", "1000") }
+        }
+        val second = groups.replaceGroup("rep-1", scope) {
+            start("second") { command("sleep", "1000") }
+        }
+
+        assertTrue(first.isStopped)
+        assertFalse(second.isStopped)
+        assertEquals(second, groups.find("rep-1"))
+        assertIs<ProcessState.Running>(second.state.value["second"])
+        second.stop()
     }
 }

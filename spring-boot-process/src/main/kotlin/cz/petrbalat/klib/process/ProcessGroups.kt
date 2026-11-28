@@ -1,85 +1,135 @@
 package cz.petrbalat.klib.process
 
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
-import org.slf4j.LoggerFactory
+import java.io.File
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
-/**
- * Háčky registru — restart a vzdání se watchdogu procesu některé skupiny. Doručují se sekvenčně mimo watchdog
- * a po [ProcessGroup.stop] už ne. Callback smí skupinu zastavit (i synchronně přes `runBlocking`).
- */
-interface ProcessGroupsListener {
-    fun restarting(group: ProcessGroup, name: String, restarting: ProcessState.Restarting) {}
-    fun gaveUp(group: ProcessGroup, giveUp: GiveUp) {}
+/** Watchdog vyčerpal restarty. Strukturovaná informace — text pro uživatele si sestaví aplikace. */
+data class GiveUp(val name: String, val restarts: Int, val logFile: File? = null)
+
+/** Stav procesu pro UI a testy (čekání na [Running] místo pollingu). */
+sealed interface ProcessState {
+    /** před spuštěním procesu */
+    data object Idle : ProcessState
+
+    data class Running(val pid: Long, val restarts: Int) : ProcessState
+
+    /** čeká na další restart číslo [restarts]; [exitCode] null = selhalo spuštění */
+    data class Restarting(val restarts: Int, val exitCode: Int?) : ProcessState
+
+    /** vyčerpán limit restartů */
+    data class GaveUp(val restarts: Int) : ProcessState
+
+    /** [ManagedProcess.stop] nebo zrušený scope */
+    data object Stopped : ProcessState
 }
 
 /**
- * Továrna + registr skupin procesů; bez Springu, ve Spring Bootu bean z autokonfigurace (`klib.process.*`).
- * [close] je pojistka pro skupiny, které aplikace nezastavila — zastaví je souběžně, nejvýš [shutdownTimeout].
+ * Watchdog procesu skupiny vyčerpal restarty. Publikuje se sekvenčně mimo watchdog — listener smí
+ * skupinu zastavit (i přes `runBlocking`). Po `ProcessGroup.stop()` se už nepublikuje.
  */
-class ProcessGroups(
-    private val defaults: ProcessDefaults = ProcessDefaults(),
-    private val listener: ProcessGroupsListener = object : ProcessGroupsListener {},
-    private val shutdownTimeout: Duration = 8.seconds,
-) : AutoCloseable {
+class ProcessGaveUpEvent(val owner: String, val groupId: String, val giveUp: GiveUp) {
+    override fun toString(): String = "ProcessGaveUpEvent(owner=$owner, groupId=$groupId, giveUp=$giveUp)"
+}
 
-    private val logger = LoggerFactory.getLogger(javaClass)
+/**
+ * Proces skupiny spadl a watchdog ho restartuje ([restarts]. restart; [exitCode] null = selhalo spuštění).
+ * Publikuje se sekvenčně mimo watchdog.
+ */
+class ProcessRestartedEvent(val owner: String, val groupId: String, val name: String, val restarts: Int, val exitCode: Int?) {
+    override fun toString(): String =
+        "ProcessRestartedEvent(owner=$owner, groupId=$groupId, name=$name, restarts=$restarts, exitCode=$exitCode)"
+}
 
-    private val _groups = MutableStateFlow<Map<String, ProcessGroup>>(emptyMap())
+/**
+ * Ovládací handle spuštěného spravovaného procesu s watchdogem v odděleném PID namespace.
+ */
+interface ManagedProcess {
+    val name: String
+    val state: StateFlow<ProcessState>
+    val isAlive: Boolean
 
-    /** živé skupiny — po `stop()` se z registru odeberou */
-    val groups: StateFlow<Map<String, ProcessGroup>> = _groups.asStateFlow()
+    /** Zruší watchdog a počká na ukončení aktuálního PID namespace. */
+    suspend fun stop()
+}
 
-    private val groupListener = object : ProcessGroupListener {
-        override fun restarted(group: ProcessGroup, name: String, restarting: ProcessState.Restarting) =
-            listener.restarting(group, name, restarting)
+/**
+ * Procesy jedné jednotky práce (instance akce, ladicí běh…); jejich watchdogy běží v přiřazeném `scope`.
+ * [stop] zastaví spuštěné procesy a navázanou práci. Každý spravovaný proces má vlastní PID namespace.
+ */
+@ProcessDsl
+interface ProcessGroup {
+    val id: String
 
-        override fun gaveUp(group: ProcessGroup, giveUp: GiveUp) = listener.gaveUp(group, giveUp)
+    /** stav procesů skupiny podle [ManagedProcess.name]; Stopped procesy zůstávají do [stop] skupiny */
+    val state: StateFlow<Map<String, ProcessState>>
 
-        override fun stopped(group: ProcessGroup) {
-            _groups.update { if (it[group.id] === group) it - group.id else it }
-        }
-    }
+    val isStopped: Boolean
+
+    /** `<logsDirectory>/<name>.log`; vyžaduje `klib.process.logs-directory` */
+    fun logFile(name: String): File
 
     /**
-     * Nová skupina; watchdogy procesů běží ve [scope]. Id musí být mezi živými skupinami unikátní — i vůči skupině,
-     * která se ještě zastavuje. Skončí-li [scope] bez [ProcessGroup.stop], skupina se zastaví a z registru zmizí sama.
+     * Spustí proces skupiny popsaný v [block]; výchozí hodnoty z `klib.process.*`.
+     * [name] je klíč ve skupině, null = název binárky.
      */
-    fun create(id: String, scope: CoroutineScope): ProcessGroup {
-        val group = ProcessGroup(id, scope, defaults, groupListener)
-        _groups.update {
-            val existing = it[id]
-            require(existing == null) {
-                if (existing?.isStopped == true) "Process group $id is still stopping" else "Process group $id already exists"
-            }
-            it + (id to group)
-        }
-        group.stopOnScopeCompletion()
-        return group
-    }
+    fun start(name: String? = null, block: GroupProcessBuilder.() -> Unit): ManagedProcess
 
-    fun find(id: String): ProcessGroup? = _groups.value[id]
+    /** Jednorázový příkaz navázaný na skupinu — [stop] ho zruší a počká na jeho konec. */
+    suspend fun runProcess(executable: String, vararg args: String, block: RunProcessBuilder.() -> Unit = {}): ProcessResult
 
-    /** Zastaví skupiny, které aplikace nezastavila — souběžně, nejvýš [shutdownTimeout]. */
-    override fun close() {
-        val remaining: Collection<ProcessGroup> = _groups.value.values
-        if (remaining.isEmpty()) return
-        logger.info("Stopping {} process groups left running: {}", remaining.size, remaining.map { it.id })
-        runBlocking {
-            // stopy jako sourozenci, ne děti timeoutu — po limitu jen přestaneme čekat (zbytek dorazí SIGKILL kontejneru)
-            val stops = remaining.map { group -> CoroutineScope(Dispatchers.IO).async { group.stop() } }
-            withTimeoutOrNull(shutdownTimeout) { stops.awaitAll() }
-                ?: logger.warn("Process groups did not stop within {}", shutdownTimeout)
-        }
-    }
+    /** Jednorázový příkaz navázaný na skupinu — [stop] ho zruší a počká na jeho konec. */
+    suspend fun runProcess(command: List<String>, block: RunProcessBuilder.() -> Unit = {}): ProcessResult
+
+    /** Spustí cyklus segmentů na pozadí ve scope skupiny; [stop] skupiny cyklus nejdřív zastaví. */
+    fun startCycle(
+        name: String,
+        minSegment: Duration = 5.seconds,
+        emptyRetry: Duration = 30.seconds,
+        segments: suspend () -> List<Segment>,
+    ): ProcessCycle
+
+    /**
+     * Cyklus segmentů skupiny v aktuální korutině — běží, dokud ji nikdo nezruší nebo se nezastaví skupina (pak se vrátí).
+     */
+    suspend fun playCycle(
+        name: String,
+        minSegment: Duration = 5.seconds,
+        emptyRetry: Duration = 30.seconds,
+        segments: suspend () -> List<Segment>,
+    )
+
+    /** Stop navázaných cyklů a všech spuštěných procesů. Doběhne i ve zrušené korutině. */
+    suspend fun stop()
+}
+
+/**
+ * Továrna a registr skupin procesů; bez Springu přes `processGroups { }`, ve Spring Bootu bean z autokonfigurace (`klib.process.*`).
+ * [close] zastaví skupiny, které aplikace nezastavila.
+ */
+interface ProcessGroups : AutoCloseable {
+    /** živé skupiny — po `stop()` se z registru odeberou */
+    val groups: StateFlow<Map<String, ProcessGroup>>
+
+    fun find(id: String): ProcessGroup?
+
+    /**
+     * Založí skupinu s watchdogy ve [scope] a vykoná na ní [block]. Při výjimce v [block] skupinu zastaví,
+     * takže nezůstane viset v registru.
+     */
+    fun group(id: String, scope: CoroutineScope, block: ProcessGroup.() -> Unit = {}): ProcessGroup
+
+    /**
+     * Zastaví případnou předchozí skupinu téhož [id], založí novou ve [scope] a vykoná [block].
+     * Při výjimce v [block] novou skupinu zastaví.
+     */
+    suspend fun replaceGroup(id: String, scope: CoroutineScope, block: ProcessGroup.() -> Unit = {}): ProcessGroup
+
+    /**
+     * Skupina na dobu [block]: vytvoří ji, spustí blok a ve `finally` zastaví — i při zrušení a výjimce.
+     * Zastavuje-li se ještě skupina se stejným id, počká na ni; živá skupina se stejným id → [IllegalArgumentException].
+     */
+    suspend fun <T> withGroup(id: String, block: suspend ProcessGroup.() -> T): T
 }

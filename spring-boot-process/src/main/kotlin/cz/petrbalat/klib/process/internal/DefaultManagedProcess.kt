@@ -1,5 +1,7 @@
-package cz.petrbalat.klib.process
+package cz.petrbalat.klib.process.internal
 
+import cz.petrbalat.klib.process.ManagedProcess
+import cz.petrbalat.klib.process.ProcessState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -23,35 +25,12 @@ import org.slf4j.LoggerFactory
 import kotlin.time.Duration
 import kotlin.time.TimeSource
 
-/** Watchdog vyčerpal restarty. Strukturovaná informace — text pro uživatele si sestaví aplikace. */
-class GiveUp(val spec: ProcessSpec, val restarts: Int) {
-    val name: String get() = spec.name
-
-    override fun toString(): String = "GiveUp(name=$name, restarts=$restarts, output=${spec.output})"
-}
-
-/** Stav procesu pro UI a testy (čekání na [Running] místo pollingu). */
-sealed interface ProcessState {
-    /** před [ManagedProcess.start] */
-    data object Idle : ProcessState
-    data class Running(val pid: Long, val restarts: Int) : ProcessState
-
-    /** čeká [RestartPolicy.delay] před restartem číslo [restarts]; [exitCode] null = selhalo spuštění */
-    data class Restarting(val restarts: Int, val exitCode: Int?) : ProcessState
-
-    /** vyčerpán [RestartPolicy.maxRestarts] */
-    data class GaveUp(val restarts: Int) : ProcessState
-
-    /** [ManagedProcess.stop] nebo zrušený scope */
-    data object Stopped : ProcessState
-}
-
 /**
  * Externí proces (Chromium, mpv, LibreOffice…) s watchdogem: restart při pádu podle [RestartPolicy], pak [ProcessState.GaveUp].
  * Watchdog je coroutine ve [scope]. Každý běh vzniká v odděleném PID namespace; jádro při ukončení jeho initu uklidí
  * i odpojené potomky. Provoz vyžaduje Linux, `unshare` a `/usr/bin/tini`.
  */
-class ManagedProcess(
+internal class DefaultManagedProcess(
     val spec: ProcessSpec,
     /** rodič watchdogu — zrušení scope proces zastaví, takže ani selhaný start nenechá proces restartovat navždy */
     private val scope: CoroutineScope,
@@ -61,11 +40,13 @@ class ManagedProcess(
      * `runBlocking`) i nový [start].
      */
     private val onStateChange: (ProcessState) -> Unit = {},
-) {
+) : ManagedProcess {
     private val logger = LoggerFactory.getLogger(javaClass)
 
+    override val name: String get() = spec.name
+
     private val _state = MutableStateFlow<ProcessState>(ProcessState.Idle)
-    val state: StateFlow<ProcessState> = _state.asStateFlow()
+    override val state: StateFlow<ProcessState> = _state.asStateFlow()
 
     // start/stop vs. přepnutí spuštění — stop() uprostřed startu by minul proces, kterému se teprve zakládá watchdog
     private val lock = Any()
@@ -77,10 +58,10 @@ class ManagedProcess(
     /** proces aktuálního spuštění; null = před startem, po zastavení nebo po selhaném restartu */
     val process: Process? get() = current?.launched?.process
 
-    val isAlive: Boolean get() = process?.isAlive == true
+    override val isAlive: Boolean get() = process?.isAlive == true
 
     /** watchdog běží (i mezi restarty) a nevzdal se — nový [start] by selhal */
-    internal val isRunning: Boolean get() = current?.isRunning == true
+    val isRunning: Boolean get() = current?.isRunning == true
 
     /**
      * Spustí proces s watchdogem. Selhání prvního spuštění vyhodí výjimku. Běžící proces (i mezi restarty)
@@ -100,7 +81,7 @@ class ManagedProcess(
     }
 
     /** Zruší watchdog a počká na ukončení aktuálního PID namespace. */
-    suspend fun stop() {
+    override suspend fun stop() {
         val run = synchronized(lock) { current } ?: return
         run.stop()
     }
@@ -235,5 +216,4 @@ class ManagedProcess(
             synchronized(lock) { if (current === this) _state.value = state }
         }
     }
-
 }

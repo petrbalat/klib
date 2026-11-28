@@ -1,5 +1,6 @@
 package cz.petrbalat.klib.process
 
+import cz.petrbalat.klib.process.internal.checkPidNamespaceSupport
 import org.junit.jupiter.api.condition.EnabledIf
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 

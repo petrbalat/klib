@@ -1,4 +1,8 @@
-package cz.petrbalat.klib.process
+package cz.petrbalat.klib.process.internal
+
+import cz.petrbalat.klib.process.RequiresDockerTestImage
+import cz.petrbalat.klib.process.isPidAlive
+import cz.petrbalat.klib.process.waitUntil
 
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test

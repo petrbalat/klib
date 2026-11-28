@@ -21,7 +21,7 @@ plugins {
 
 allprojects {
     group = "io.github.petrbalat"
-    version = "2.1.3"
+    version = "2.1.4"
 
     plugins.withType<JavaBasePlugin> {
         extensions.configure<JavaPluginExtension> {

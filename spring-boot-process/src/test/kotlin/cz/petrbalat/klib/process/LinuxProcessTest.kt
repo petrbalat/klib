@@ -33,7 +33,7 @@ class LinuxProcessTest {
     @Test
     @RequiresPidNamespace
     fun `stop skupiny uklidí odpojeného setsid potomka přes PID namespace`() {
-        val group = groups.create("detached", scope)
+        val group = groups.group("detached", scope)
         val ready = File(dir, "ready")
         val process = group.start {
             command("sh", "-c", "setsid sh -c 'exec sleep 1001' </dev/null >/dev/null 2>&1 & touch '${ready.path}'; exec sleep 1000")
@@ -51,7 +51,7 @@ class LinuxProcessTest {
 
     @Test
     fun `stop skupiny zruší runProcess přímý proces a počká na něj`() = runBlocking {
-        val group = groups.create("run-process", scope)
+        val group = groups.group("run-process", scope)
         val pidFile = File(dir, "run-process.pid")
         val task = async(Dispatchers.IO) {
             group.runProcess("sh", "-c", "echo \$\$ > '${pidFile.path}'; exec sleep 1000") {
@@ -94,7 +94,8 @@ class LinuxProcessTest {
     private fun awaitDescendant(process: ManagedProcess, command: String, argument: String): ProcessHandle {
         var descendant: ProcessHandle? = null
         waitUntil(5.seconds) {
-            descendant = process.process?.toHandle()?.descendants()?.toList()?.firstOrNull {
+            val pid = (process.state.value as? ProcessState.Running)?.pid ?: return@waitUntil false
+            descendant = ProcessHandle.of(pid).orElse(null)?.descendants()?.toList()?.firstOrNull {
                 it.isAlive && it.info().command().orElse("").substringAfterLast('/') == command &&
                     argument in it.info().arguments().orElse(emptyArray())
             }

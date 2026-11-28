@@ -1,4 +1,4 @@
-package cz.petrbalat.klib.process
+package cz.petrbalat.klib.process.internal
 
 import kotlin.test.Test
 import kotlin.test.assertEquals

@@ -1,4 +1,4 @@
-package cz.petrbalat.klib.process.interval
+package cz.petrbalat.klib.process
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
@@ -22,7 +22,10 @@ class IntervalSchedulerClockTest {
     fun `skok hodin dopředu po NTP synchronizaci spustí interval do clockCheck`() = runBlocking {
         // zařízení bez RTC po bootu — hodiny v roce 1970, plán už z reálného světa
         val clock = MovableClock(Instant.EPOCH, zone)
-        val scheduler = IntervalScheduler<Int>(clock, clockCheck = 50.milliseconds)
+        val scheduler = intervalScheduler<Int> {
+            this.clock = clock
+            clockCheck = 50.milliseconds
+        }
         try {
             val started = CompletableDeferred<Unit>()
             val start = LocalDateTime.of(2026, 10, 10, 12, 0)
@@ -42,7 +45,7 @@ class IntervalSchedulerClockTest {
     fun `přechod na letní čas neposune start o hodinu`() = runBlocking {
         // 29. 3. 2026 v 2:00 SEČ se posouvá na 3:00 SELČ
         val clock = MovableClock(LocalDateTime.of(2026, 3, 29, 1, 59, 59, 700_000_000).atZone(zone).toInstant(), zone)
-        val scheduler = IntervalScheduler<Int>(clock)
+        val scheduler = intervalScheduler<Int> { this.clock = clock }
         try {
             val started = CompletableDeferred<Unit>()
             // 3:00:00,2 SELČ je za 500 ms; rozdíl LocalDateTime by byl hodina

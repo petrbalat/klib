@@ -1,4 +1,9 @@
-package cz.petrbalat.klib.process
+package cz.petrbalat.klib.process.internal
+
+import cz.petrbalat.klib.process.RequiresPidNamespace
+import cz.petrbalat.klib.process.processSpec
+import cz.petrbalat.klib.process.runProcess
+import cz.petrbalat.klib.process.waitUntil
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,7 +58,7 @@ class ProcessSpecTest {
             logTo(log)
             noRestart()
         }
-        val process = ManagedProcess(spec, scope)
+        val process = DefaultManagedProcess(spec, scope)
         process.start()
         try {
             waitUntil { log.exists() && log.readText().isNotBlank() }

@@ -1,4 +1,4 @@
-package cz.petrbalat.klib.process.interval
+package cz.petrbalat.klib.process
 
 import cz.petrbalat.klib.jdk.datetime.now
 import kotlinx.coroutines.CompletableDeferred
@@ -68,7 +68,7 @@ class IntervalSchedulerTest {
     fun setUp() {
         // Vytváříme fresh scheduler per test, aby testy byly izolované.
         // Použití systémových hodin (default) — testy běží v reálném čase.
-        scheduler = IntervalScheduler()
+        scheduler = intervalScheduler()
     }
 
     @AfterEach
@@ -528,7 +528,7 @@ class IntervalSchedulerTest {
 
     @Test
     fun `zaseknutý onEnd starého plánu nezablokuje nový plán navždy`() = runBlocking {
-        val scheduler = IntervalScheduler<Int>(callbackTimeout = CALLBACK_TIMEOUT.milliseconds)
+        val scheduler = intervalScheduler<Int> { callbackTimeout = CALLBACK_TIMEOUT.milliseconds }
         val hang = CompletableDeferred<Unit>()
         val secondStarted = CompletableDeferred<Unit>()
         try {
@@ -552,7 +552,7 @@ class IntervalSchedulerTest {
 
     @Test
     fun `zaseknutý onStart nezablokuje cancelAndJoin navždy a dostane onEnd(StartFailed)`() = runBlocking {
-        val scheduler = IntervalScheduler<Int>(callbackTimeout = CALLBACK_TIMEOUT.milliseconds)
+        val scheduler = intervalScheduler<Int> { callbackTimeout = CALLBACK_TIMEOUT.milliseconds }
         val hang = CompletableDeferred<Unit>()
         val entered = CompletableDeferred<Unit>()
         val endReasons = ConcurrentLinkedQueue<EndReason>()
@@ -577,7 +577,7 @@ class IntervalSchedulerTest {
 
     @Test
     fun `zaseknutý onStart bez cancelu ukončí interval po callbackTimeout`() = runBlocking {
-        val scheduler = IntervalScheduler<Int>(callbackTimeout = CALLBACK_TIMEOUT.milliseconds)
+        val scheduler = intervalScheduler<Int> { callbackTimeout = CALLBACK_TIMEOUT.milliseconds }
         val hang = CompletableDeferred<Unit>()
         try {
             scheduler.schedule(1, now, null) { onStart { hang.await() } }

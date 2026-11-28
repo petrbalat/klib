@@ -1,20 +1,31 @@
 package cz.petrbalat.klib.process
 
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.first
+import cz.petrbalat.klib.process.internal.DEFAULT_MAX_LOG_BYTES
+import cz.petrbalat.klib.process.internal.DefaultProcessGroups
+import cz.petrbalat.klib.process.internal.ProcessDefaults
+import cz.petrbalat.klib.process.internal.ProcessGroupsListener
+import cz.petrbalat.klib.process.internal.ProcessHooks
+import cz.petrbalat.klib.process.internal.ProcessOutput
+import cz.petrbalat.klib.process.internal.RestartPolicy
 import java.io.File
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /** Proces skupiny — k popisu přidává log v `klib.process.logs-directory` a háčky restartu / vzdání se. */
 @ProcessDsl
-class GroupProcessBuilder internal constructor(private val group: ProcessGroup) : ProcessSpecBuilder(group.defaults) {
+class GroupProcessBuilder internal constructor(
+    private val logsDirectory: File?,
+    defaults: ProcessDefaults,
+) : ProcessSpecBuilder(defaults) {
     private val restartingHooks = mutableListOf<(ProcessState.Restarting) -> Unit>()
     private val gaveUpHooks = mutableListOf<(GiveUp) -> Unit>()
 
-    /** `<logs-directory>/<fileName ?: name>.log` ([ProcessGroup.logFile]); název se vyhodnotí až při spuštění */
-    fun logToFile(fileName: String? = null, maxBytes: Long = ProcessOutput.ToFile.DEFAULT_MAX_BYTES) {
-        outputResolver = { resolvedName -> ProcessOutput.ToFile(group.logFile(fileName ?: resolvedName), maxBytes) }
+    /** `<logs-directory>/<fileName ?: name>.log`; název i existence adresáře se vyhodnotí při spuštění */
+    fun logToFile(fileName: String? = null, maxBytes: Long = DEFAULT_MAX_LOG_BYTES) {
+        outputResolver = { resolvedName ->
+            val dir = checkNotNull(logsDirectory) { "klib.process.logs-directory is not set" }
+            ProcessOutput.ToFile(File(dir, "${fileName ?: resolvedName}.log"), maxBytes)
+        }
     }
 
     /** doručuje se sekvenčně mimo watchdog; smí skupinu zastavit (i přes `runBlocking`) */
@@ -33,39 +44,13 @@ class GroupProcessBuilder internal constructor(private val group: ProcessGroup) 
     )
 }
 
-/**
- * Spustí proces skupiny popsaný v [block]; výchozí hodnoty z `klib.process.*` ([ProcessDefaults]).
- * [name] je klíč ve skupině, null = název binárky.
- */
-fun ProcessGroup.start(name: String? = null, block: GroupProcessBuilder.() -> Unit): ManagedProcess {
-    val builder = GroupProcessBuilder(this).apply { this.name = name }.apply(block)
-    return start(builder.build(), builder.hooks())
-}
-
-/**
- * Skupina na dobu [block]: vytvoří ji, spustí blok a ve `finally` zastaví — i při zrušení a výjimce. Watchdogy jsou
- * potomci volající korutiny (strukturovaná souběžnost). Zastavuje-li se ještě skupina se stejným id (předchozí běh
- * akce), počká na ni místo chyby; živá skupina se stejným id → [IllegalArgumentException].
- */
-suspend fun <T> ProcessGroups.withGroup(id: String, block: suspend ProcessGroup.() -> T): T {
-    groups.first { it[id]?.isStopped != true }
-    return coroutineScope {
-        val group = create(id, this)
-        try {
-            group.block()
-        } finally {
-            group.stop() // NonCancellable uvnitř; watchdogy skončí → coroutineScope se dokončí
-        }
-    }
-}
-
 /** Registr skupin bez Springu; ve Spring Bootu ho dává autokonfigurace z `klib.process.*`. */
 @ProcessDsl
 class ProcessGroupsBuilder internal constructor() {
     /** základ pro [ProcessGroup.logFile] a `logToFile()` */
     var logsDirectory: File? = null
 
-    var restart: RestartPolicy = RestartPolicy()
+    internal var restart: RestartPolicy = RestartPolicy()
     var gracefulStop: Duration = 5.seconds
 
     /** strop pro [ProcessGroups.close] */
@@ -78,28 +63,26 @@ class ProcessGroupsBuilder internal constructor() {
         restart = RestartPolicyBuilder(restart).apply(block).build()
     }
 
-    /** viz [ProcessGroupsListener.restarting] */
+    /** Doručuje se sekvenčně mimo watchdog a po zastavení skupiny už ne. */
     fun onRestarting(block: (group: ProcessGroup, name: String, restarting: ProcessState.Restarting) -> Unit) {
         restartingHooks += block
     }
 
-    /** viz [ProcessGroupsListener.gaveUp] */
+    /** Doručuje se sekvenčně mimo watchdog a po zastavení skupiny už ne. */
     fun onGaveUp(block: (group: ProcessGroup, giveUp: GiveUp) -> Unit) {
         gaveUpHooks += block
     }
 
-    internal fun build(): ProcessGroups {
-        return ProcessGroups(
-            defaults = ProcessDefaults(restart, gracefulStop, logsDirectory),
-            listener = object : ProcessGroupsListener {
-                override fun restarting(group: ProcessGroup, name: String, restarting: ProcessState.Restarting) =
-                    restartingHooks.forEach { it(group, name, restarting) }
+    internal fun build(): ProcessGroups = DefaultProcessGroups(
+        defaults = ProcessDefaults(restart, gracefulStop, logsDirectory),
+        listener = object : ProcessGroupsListener {
+            override fun restarting(group: ProcessGroup, name: String, restarting: ProcessState.Restarting) =
+                restartingHooks.forEach { it(group, name, restarting) }
 
-                override fun gaveUp(group: ProcessGroup, giveUp: GiveUp) = gaveUpHooks.forEach { it(group, giveUp) }
-            },
-            shutdownTimeout = shutdownTimeout,
-        )
-    }
+            override fun gaveUp(group: ProcessGroup, giveUp: GiveUp) = gaveUpHooks.forEach { it(group, giveUp) }
+        },
+        shutdownTimeout = shutdownTimeout,
+    )
 }
 
 /**

@@ -1,6 +1,9 @@
-package cz.petrbalat.klib.process.interval
+package cz.petrbalat.klib.process.internal
 
-import cz.petrbalat.klib.process.ProcessDsl
+import cz.petrbalat.klib.process.EndReason
+import cz.petrbalat.klib.process.IntervalBuilder
+import cz.petrbalat.klib.process.IntervalHandle
+import cz.petrbalat.klib.process.IntervalScheduler
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -10,7 +13,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -35,37 +37,13 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * Scheduler časových intervalů s párovanými start/end callbacky.
- *
- * Jeden [Job] na celý interval → cancel zruší obě fáze atomicky. Pokud `onStart`
- * začal, `onEnd` se zavolá vždy — i po jeho selhání ([EndReason.StartFailed]), při cancel
- * i shutdown — díky `try/finally` + `NonCancellable`; důvod konce nese [EndReason]. Opakované [schedule] se stejným `id`
- * předchozí interval nahradí (replace-on-reschedule); nový interval startuje až
- * po úplném doběhnutí starého včetně jeho `onEnd` — cancel event starého plánu
- * tak nikdy nepředběhne start nového (a nezabije mu proces). `end == null` =
- * nekonečný interval (čeká na [cancel]/[shutdown]).
- *
- * `onStart` i `onEnd` mají strop [callbackTimeout] — zaseknutý callback by jinak (NonCancellable)
- * blokoval cancel i nový plán téhož id navždy. Strop zastaví jen suspendující callback; blokující
- * volání (I/O bez suspendu) přerušit nejde.
- *
- * Callbacky běží na [Dispatchers.Default]. Konflikty mezi intervaly tato třída NEŘEŠÍ —
- * to dělá konzument (vytlačení přes [IntervalHandle] z `onStart`). Persistenci ani validaci
- * start<end taky neřeší. Bez Spring anotací — konzument ho deklaruje jako `@Bean` (destroy = [shutdown]).
- *
- * `start`/`end` jsou lokální časy v zóně [clock] — čeká se na odpovídající okamžik ([Instant]), takže přechod
- * letního času interval neposune o hodinu. Hodiny se při čekání čtou znovu každých [clockCheck] — jeden dlouhý
- * `delay` běží na monotónním čase a skok hodin (NTP po bootu zařízení bez RTC) by nezaznamenal.
- *
- * @property clock Clock pro výpočet času do start/end; v testech přepsatelný.
- * @property callbackTimeout strop pro `onStart` i `onEnd`; `onStart` po něm = jako výjimka (`onEnd(StartFailed)`).
- * @property clockCheck nejdelší čekání bez nového čtení hodin — o tolik nejvýš se start/end opozdí po skoku hodin.
+ * Výchozí implementace [IntervalScheduler] s párovanými start/end callbacky a hlídáním skoku hodin.
  */
-class IntervalScheduler<K : Any>(
+internal class DefaultIntervalScheduler<K : Any>(
     private val clock: Clock = Clock.systemDefaultZone(),
     private val callbackTimeout: Duration = 30.seconds,
     private val clockCheck: Duration = 30.seconds,
-) {
+) : IntervalScheduler<K> {
 
     /**
      * Naplánovaný interval: [running] (onStart už proběhl) + [replaced] (zrušen kvůli
@@ -113,23 +91,7 @@ class IntervalScheduler<K : Any>(
 
     private val logger = LoggerFactory.getLogger(javaClass)
 
-    /**
-     * Naplánuje interval [start]..[end] s callbacky z [block] (`onStart` povinný, `onEnd` a `awaitReady` volitelné).
-     *
-     * Život intervalu: replace předchozího (id) → čekání na `start` → `awaitReady` → `onStart`
-     * → čekání na `end` (nebo `awaitCancellation` když `end == null`) → `onEnd(reason)`.
-     *
-     * Hrany: `start` v minulosti → onStart hned; `end` v minulosti → přeskočeno
-     * celé (běžící interval téhož id skončí s [EndReason.Cancelled]); výjimka v `onStart` nebo
-     * `onStart` delší než [callbackTimeout] → `onEnd(StartFailed)` — úklid případně rozběhnuté akce;
-     * cancel během běžícího `onStart` → handler doběhne celý a pak přijde `onEnd`; `onEnd` delší
-     * než [callbackTimeout] → zruší se (nový plán téhož id na něj čeká nejvýš tak dlouho).
-     *
-     * `awaitReady` běží po dosažení `start` a před `onStart` a je zrušitelný: cancel/replace
-     * během čekání interval ukončí bez `onStart` i `onEnd`. Nestihne-li se do `end`, interval
-     * se přeskočí. Použití: akce čeká na stažení souborů, běžící obsah mezitím hraje dál.
-     */
-    fun schedule(id: K, start: LocalDateTime, end: LocalDateTime?, block: IntervalBuilder.() -> Unit) {
+    override fun schedule(id: K, start: LocalDateTime, end: LocalDateTime?, block: IntervalBuilder.() -> Unit) {
         val callbacks = IntervalBuilder().apply(block)
         schedule(id, start, end, callbacks.startCallback(), callbacks.onEnd, callbacks.awaitReady)
     }
@@ -252,19 +214,9 @@ class IntervalScheduler<K : Any>(
         }
     }
 
-    /**
-     * Zruší interval podle id. Pokud běžel (onStart proběhl), jeho `onEnd`
-     * doběhne asynchronně přes try/finally. Vrací `false`, pokud takový
-     * aktivní interval neexistuje.
-     */
-    fun cancel(id: K): Boolean = removeAndCancel(id) != null
+    override fun cancel(id: K): Boolean = removeAndCancel(id) != null
 
-    /**
-     * Jako [cancel], ale suspenduje, dokud zrušený interval úplně nedoběhne
-     * (včetně `onEnd`). Použij, když na cancel navazuje další akce, která
-     * nesmí předběhnout cancel event.
-     */
-    suspend fun cancelAndJoin(id: K): Boolean {
+    override suspend fun cancelAndJoin(id: K): Boolean {
         val pending = removeAndCancel(id) ?: return false
         pending.joinAll()
         return true
@@ -283,24 +235,13 @@ class IntervalScheduler<K : Any>(
         return pending
     }
 
-    /** `true` pokud je interval naplánován nebo běží. Pro replace/cancel nepoužívej (race) — volej rovnou [schedule]/[cancel]. */
-    fun isActive(id: K): Boolean = synchronized(lock) { slots[id]?.active?.job?.isActive == true }
+    override fun isActive(id: K): Boolean = synchronized(lock) { slots[id]?.active?.job?.isActive == true }
 
-    /** Snapshot id všech naplánovaných intervalů (včetně čekajících na svůj start). */
-    fun activeIds(): Set<K> = synchronized(lock) { slots.filterValues { it.active != null }.keys.toSet() }
+    override fun activeIds(): Set<K> = synchronized(lock) { slots.filterValues { it.active != null }.keys.toSet() }
 
-    /**
-     * Snapshot id intervalů, jejichž `onStart` už proběhl (skutečně běží).
-     * Na rozdíl od [activeIds] sem nepatří ty čekající na budoucí start.
-     */
-    fun runningIds(): Set<K> = synchronized(lock) { slots.filterValues { it.active?.running?.get() == true }.keys.toSet() }
+    override fun runningIds(): Set<K> = synchronized(lock) { slots.filterValues { it.active?.running?.get() == true }.keys.toSet() }
 
-    /**
-     * Zruší scope → všechny intervaly (u `@Bean` ho Spring volá při zániku kontextu) a blokuje, dokud jejich
-     * `onEnd` (kde proběhl onStart) nedoběhnou — nejvýš 2 × [callbackTimeout] (rozběhnutý `onStart` + `onEnd`).
-     * Nevolat z callbacku intervalu — čekal by sám na sebe až do limitu.
-     */
-    fun shutdown() {
+    override fun shutdown() {
         logger.info("Shutting down IntervalScheduler — cancelling {} intervals", activeIds().size)
         val job = scope.coroutineContext.job
         shuttingDown.set(true)
@@ -348,57 +289,4 @@ class IntervalScheduler<K : Any>(
     private fun LocalDateTime.toInstant(): Instant = atZone(clock.zone).toInstant()
 
     private fun millisUntil(target: Instant): Long = clock.instant().until(target, ChronoUnit.MILLIS)
-}
-
-/**
- * Jedno konkrétní naplánování intervalu (předává se do `onStart`). Na rozdíl od id se nesplete
- * s novější verzí plánu po replace-on-reschedule — vytlačení tak nikdy nezruší (a nečeká na) nový start.
- */
-interface IntervalHandle {
-    /** Zruší tento interval a počká na jeho úplné doběhnutí včetně `onEnd`; už skončený = no-op. */
-    suspend fun cancelAndJoin()
-}
-
-/** Proč interval skončil — `onEnd(reason)`. */
-enum class EndReason {
-    /** dosažen `end` */
-    Ended,
-
-    /** `cancel(id)`, `cancelAndJoin(id)`, [IntervalHandle.cancelAndJoin] nebo nový plán téhož id s koncem v minulosti */
-    Cancelled,
-
-    /** nahrazen novým plánem téhož id — akce se hned restartuje, neoznačovat jako ukončenou */
-    Replaced,
-
-    /** [IntervalScheduler.shutdown] — vypnutí aplikace; plán po jejím startu pokračuje, neoznačovat jako ukončený */
-    Shutdown,
-
-    /** `onStart` vyhodil výjimku nebo překročil `callbackTimeout` — úklid případně rozběhnuté akce */
-    StartFailed,
-}
-
-/** Callbacky intervalu v DSL — `schedule(id, start, end) { awaitReady { … }; onStart { … }; onEnd { reason -> … } }`. */
-@ProcessDsl
-class IntervalBuilder internal constructor() {
-    private var onStart: (suspend (IntervalHandle) -> Unit)? = null
-    internal var onEnd: suspend (EndReason) -> Unit = {}
-        private set
-    internal var awaitReady: suspend () -> Unit = {}
-        private set
-
-    /** po dosažení `start`, před `onStart`; zrušitelné — nestihne-li se do `end`, interval se přeskočí */
-    fun awaitReady(block: suspend () -> Unit) {
-        awaitReady = block
-    }
-
-    /** povinné; [IntervalHandle] vytlačí konfliktní interval bez rizika záměny s novější verzí plánu */
-    fun onStart(block: suspend (IntervalHandle) -> Unit) {
-        onStart = block
-    }
-
-    fun onEnd(block: suspend (EndReason) -> Unit) {
-        onEnd = block
-    }
-
-    internal fun startCallback(): suspend (IntervalHandle) -> Unit = checkNotNull(onStart) { "onStart is not set" }
 }

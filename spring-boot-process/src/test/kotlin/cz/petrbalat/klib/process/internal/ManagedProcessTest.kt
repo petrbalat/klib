@@ -1,4 +1,14 @@
-package cz.petrbalat.klib.process
+package cz.petrbalat.klib.process.internal
+
+import cz.petrbalat.klib.process.ProcessSpecBuilder
+import cz.petrbalat.klib.process.ProcessState
+import cz.petrbalat.klib.process.RequiresPidNamespace
+import cz.petrbalat.klib.process.await
+import cz.petrbalat.klib.process.fixture
+import cz.petrbalat.klib.process.isPidAlive
+import cz.petrbalat.klib.process.lineCount
+import cz.petrbalat.klib.process.processSpec
+import cz.petrbalat.klib.process.waitUntil
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,7 +48,7 @@ class ManagedProcessTest {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private var managed: ManagedProcess? = null
+    private var managed: DefaultManagedProcess? = null
 
     @AfterEach
     fun tearDown() {
@@ -54,7 +64,7 @@ class ManagedProcessTest {
         scope: CoroutineScope = this.scope,
         onStateChange: (ProcessState) -> Unit = {},
         spec: ProcessSpecBuilder.() -> Unit,
-    ): ManagedProcess = ManagedProcess(processSpec(spec), scope, onStateChange).also { managed = it; it.start() }
+    ): DefaultManagedProcess = DefaultManagedProcess(processSpec(spec), scope, onStateChange).also { managed = it; it.start() }
 
     @Test
     fun `bez stabilního běhu se po vyčerpání limitu restartů vzdá`() {
@@ -174,7 +184,7 @@ class ManagedProcessTest {
             command("sh", fixture("crash-loop.sh"), "0.1")
             restart { maxRestarts = 1; delay = RESTART_DELAY; stableRun = Duration.INFINITE }
         }
-        val process = ManagedProcess(spec, scope, onStateChange = { states += it })
+        val process = DefaultManagedProcess(spec, scope, onStateChange = { states += it })
         assertEquals(ProcessState.Idle, process.state.value)
         managed = process
         process.start()
@@ -333,12 +343,12 @@ class ManagedProcessTest {
         // automatický nový pokus po vyčerpání restartů — finally předchozího watchdogu dřív zabil nový proces
         val marker = File(dir, "ready")
         val retried = AtomicBoolean()
-        lateinit var process: ManagedProcess
+        lateinit var process: DefaultManagedProcess
         val spec = processSpec {
             command("sh", "-c", "test -f '${marker.path}' && exec sleep 1000; exit 1")
             noRestart()
         }
-        process = ManagedProcess(
+        process = DefaultManagedProcess(
             spec,
             scope = scope,
             onStateChange = {

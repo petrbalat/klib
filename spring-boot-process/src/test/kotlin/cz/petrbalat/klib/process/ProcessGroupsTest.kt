@@ -40,7 +40,7 @@ class ProcessGroupsTest {
 
     @Test
     fun `listener dostane restart i vzdání se procesu skupiny`() {
-        val group = groups.create("g-1", scope)
+        val group = groups.group("g-1", scope)
         group.start("player") {
             command("sh", "-c", "exit 1")
             restart { maxRestarts = 1; delay = 10.milliseconds }
@@ -53,7 +53,7 @@ class ProcessGroupsTest {
 
     @Test
     fun `close zastaví skupiny, které aplikace nezastavila`() {
-        val group = groups.create("forgotten", scope)
+        val group = groups.group("forgotten", scope)
         val process = group.start { command("sleep", "1000") }
 
         groups.close()
@@ -65,7 +65,7 @@ class ProcessGroupsTest {
     @Test
     fun `stop po zrušení scope čeká na ukončení procesu`() {
         val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val group = groups.create("action-7", actionScope)
+        val group = groups.group("action-7", actionScope)
         val process = group.start { command("sleep", "1000") }
         val pid = assertIs<ProcessState.Running>(process.state.value).pid
 
@@ -79,7 +79,7 @@ class ProcessGroupsTest {
 
     @Test
     fun `id skupiny, která se ještě zastavuje, hlásí srozumitelnou chybu`() {
-        val group = groups.create("action-42", scope)
+        val group = groups.group("action-42", scope)
         // ignoruje SIGTERM → stop trvá celý gracefulStop
         group.start {
             command("sh", fixture("ignore-term.sh"))
@@ -88,10 +88,10 @@ class ProcessGroupsTest {
         val stopping = scope.launch { group.stop() }
         waitUntil { group.isStopped }
 
-        val error = assertFailsWith<IllegalArgumentException> { groups.create("action-42", scope) }
+        val error = assertFailsWith<IllegalArgumentException> { groups.group("action-42", scope) }
         assertEquals("Process group action-42 is still stopping", error.message)
 
         runBlocking { stopping.join() }
-        groups.create("action-42", scope)
+        groups.group("action-42", scope)
     }
 }

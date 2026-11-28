@@ -1,9 +1,11 @@
-package cz.petrbalat.klib.process.cycle
+package cz.petrbalat.klib.process.internal
 
 import cz.petrbalat.klib.process.RequiresPidNamespace
-import cz.petrbalat.klib.process.RestartPolicy
+import cz.petrbalat.klib.process.Segment
+import cz.petrbalat.klib.process.SegmentBuilder
 import cz.petrbalat.klib.process.fixture
 import cz.petrbalat.klib.process.processGroups
+import cz.petrbalat.klib.process.segment
 import cz.petrbalat.klib.process.waitUntil
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.filterNotNull
@@ -426,7 +428,7 @@ class SegmentCyclePlayerTest {
     @Test
     @RequiresPidNamespace
     fun `stop skupiny ukončí playCycle a další segment už nezačne`() = runBlocking {
-        val group = processGroups().create("action-1", scope)
+        val group = processGroups().group("action-1", scope)
         val prepared = AtomicInteger()
         val startedFile = File.createTempFile("segment", ".txt").apply { deleteOnExit(); delete() }
         val cycle = scope.launch(Dispatchers.IO) {
@@ -450,8 +452,31 @@ class SegmentCyclePlayerTest {
 
     @Test
     @RequiresPidNamespace
+    fun `startCycle běží na pozadí a zastaví ho cycle stop i group stop`() = runBlocking {
+        val group = processGroups().group("action-cycle", scope)
+        val startedFile = File.createTempFile("start-cycle", ".txt").apply { deleteOnExit(); delete() }
+        val prepared = AtomicInteger()
+
+        val cycle = group.startCycle("cycle", minSegment = MIN_SEGMENT.milliseconds) {
+            listOf(
+                segment(10.seconds) {
+                    command("sh", "-c", "touch '${startedFile.path}'; exec sleep 60")
+                    prepare { prepared.incrementAndGet() }
+                },
+            )
+        }
+        waitUntil { startedFile.exists() }
+
+        cycle.stop()
+        delay(SETTLE_TIME.milliseconds)
+        assertEquals(1, prepared.get())
+        group.stop()
+    }
+
+    @Test
+    @RequiresPidNamespace
     fun `stop skupiny z whilePlaying nečeká sám na sebe`() = runBlocking {
-        val group = processGroups().create("action-2", scope)
+        val group = (processGroups() as DefaultProcessGroups).register("action-2", scope)
         val stopped = CompletableDeferred<Unit>()
         val segmentPlayer = SegmentCyclePlayer(scope, MIN_SEGMENT.milliseconds, group)
         segmentPlayer.start("cycle") {

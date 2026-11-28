@@ -1,5 +1,11 @@
 package cz.petrbalat.klib.process
 
+import cz.petrbalat.klib.process.internal.DefaultManagedProcess
+import cz.petrbalat.klib.process.internal.DefaultProcessGroup
+import cz.petrbalat.klib.process.internal.ProcessDefaults
+import cz.petrbalat.klib.process.internal.ProcessGroupListener
+import cz.petrbalat.klib.process.internal.ProcessSpec
+import cz.petrbalat.klib.process.internal.RestartPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -56,7 +62,7 @@ class ProcessGroupTest {
     }
 
     private fun group(id: String = "12-3", defaults: ProcessDefaults = ProcessDefaults(logsDirectory = logs)) =
-        ProcessGroup(id, scope, defaults, listener)
+        DefaultProcessGroup(id, scope, defaults, listener)
 
     @AfterEach
     fun tearDown() {
@@ -98,7 +104,7 @@ class ProcessGroupTest {
         val giveUp = gaveUp.single()
         assertEquals("sh", giveUp.name)
         assertEquals(2, giveUp.restarts)
-        assertEquals(ProcessOutput.ToFile(log), giveUp.spec.output)
+        assertEquals(log, giveUp.logFile)
         assertEquals(2, restarts.get())
     }
 
@@ -163,7 +169,7 @@ class ProcessGroupTest {
 
     @Test
     fun `logFile bez logs-directory selže`() {
-        val group = ProcessGroup("1", scope, ProcessDefaults(), listener)
+        val group = DefaultProcessGroup("1", scope, ProcessDefaults(), listener)
         assertFailsWith<IllegalStateException> { group.logFile("x") }
     }
 
@@ -248,7 +254,7 @@ class ProcessGroupTest {
             assertEquals(ProcessState.Stopped, process.state.value)
             assertEquals(listOf("12-3"), stopped)
         } finally {
-            if (!hookDone.isDone) process.process?.destroyForcibly()
+            if (!hookDone.isDone) (process as? DefaultManagedProcess)?.process?.destroyForcibly()
         }
     }
 
@@ -448,7 +454,7 @@ class ProcessGroupTest {
             assertFalse(process.isAlive)
             assertEquals(ProcessState.Stopped, process.state.value)
         } finally {
-            if (!hookDone.isDone) process.process?.destroyForcibly()
+            if (!hookDone.isDone) (process as? DefaultManagedProcess)?.process?.destroyForcibly()
         }
     }
 

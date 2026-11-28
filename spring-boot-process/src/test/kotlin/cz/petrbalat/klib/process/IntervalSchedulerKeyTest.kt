@@ -1,4 +1,4 @@
-package cz.petrbalat.klib.process.interval
+package cz.petrbalat.klib.process
 
 import kotlinx.coroutines.runBlocking
 import java.time.LocalDateTime
@@ -12,7 +12,7 @@ class IntervalSchedulerKeyTest {
 
     @Test
     fun `string klíč - schedule, runningIds a cancelAndJoin`() = runBlocking {
-        val scheduler = IntervalScheduler<String>()
+        val scheduler = intervalScheduler<String>()
         try {
             val started = CompletableFuture<Unit>()
             val ended = CompletableFuture<EndReason>()

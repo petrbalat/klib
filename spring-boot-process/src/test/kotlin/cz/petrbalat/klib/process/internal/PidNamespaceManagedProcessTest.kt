@@ -1,4 +1,10 @@
-package cz.petrbalat.klib.process
+package cz.petrbalat.klib.process.internal
+
+import cz.petrbalat.klib.process.ProcessState
+import cz.petrbalat.klib.process.RequiresPidNamespace
+import cz.petrbalat.klib.process.await
+import cz.petrbalat.klib.process.runProcess
+import cz.petrbalat.klib.process.waitUntil
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,7 +29,7 @@ class PidNamespaceManagedProcessTest {
     lateinit var dir: File
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val processes = mutableListOf<ManagedProcess>()
+    private val processes = mutableListOf<DefaultManagedProcess>()
 
     @AfterEach
     fun tearDown() {
@@ -179,7 +185,7 @@ class PidNamespaceManagedProcessTest {
         script: String,
         gracefulStop: Duration,
         restart: RestartPolicy = RestartPolicy.NEVER,
-    ): ManagedProcess = ManagedProcess(
+    ): DefaultManagedProcess = DefaultManagedProcess(
         ProcessSpec(
             command = listOf("sh", "-c", script),
             name = name,
@@ -189,7 +195,7 @@ class PidNamespaceManagedProcessTest {
         scope,
     ).also { processes += it; it.start() }
 
-    private fun awaitInit(managed: ManagedProcess): ProcessHandle {
+    private fun awaitInit(managed: DefaultManagedProcess): ProcessHandle {
         var init: ProcessHandle? = null
         waitUntil(5.seconds) {
             init = managed.process?.toHandle()?.children()?.toList()?.firstOrNull {
@@ -200,7 +206,7 @@ class PidNamespaceManagedProcessTest {
         return checkNotNull(init) { "ManagedProcess did not start namespace tini" }
     }
 
-    private fun awaitChild(managed: ManagedProcess, command: String, argument: String? = null): ProcessHandle {
+    private fun awaitChild(managed: DefaultManagedProcess, command: String, argument: String? = null): ProcessHandle {
         var child: ProcessHandle? = null
         waitUntil(5.seconds) {
             child = managed.process?.toHandle()?.descendants()?.toList()?.firstOrNull {

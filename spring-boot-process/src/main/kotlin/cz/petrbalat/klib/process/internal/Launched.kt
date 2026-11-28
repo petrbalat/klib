@@ -1,4 +1,4 @@
-package cz.petrbalat.klib.process
+package cz.petrbalat.klib.process.internal
 
 import org.slf4j.LoggerFactory
 import java.io.File
@@ -64,7 +64,7 @@ private fun namespaceCommand(command: List<String>): List<String> {
  * Ověří, že runtime dovolí spravované procesy (Linux, tini, user/PID namespace) — jinak každý start skončí
  * kódem 1 a chyba je jen v logu procesu. Při selhání [IllegalStateException] s výstupem `unshare`.
  */
-fun checkPidNamespaceSupport(timeout: Duration = 5.seconds) {
+internal fun checkPidNamespaceSupport(timeout: Duration = 5.seconds) {
     val process = startOsProcess(namespaceCommand(listOf("true")))
     process.outputStream.close()
     val exited = process.waitFor(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
@@ -95,7 +95,7 @@ internal class Launched(
             val remaining = timeout - startedAt.elapsedNow()
             if (!remaining.isPositive()) {
                 killWrapper()
-                throw IllegalStateException("Timed out waiting for managed command ${name} to start")
+                throw IllegalStateException("Timed out waiting for managed command $name to start")
             }
             Thread.sleep(minOf(10L, remaining.inWholeMilliseconds.coerceAtLeast(1)))
         }

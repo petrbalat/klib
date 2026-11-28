@@ -1,4 +1,9 @@
-package cz.petrbalat.klib.process
+package cz.petrbalat.klib.process.internal
+
+import cz.petrbalat.klib.process.ProcessState
+import cz.petrbalat.klib.process.RequiresDockerTestImage
+import cz.petrbalat.klib.process.await
+import cz.petrbalat.klib.process.waitUntil
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +34,7 @@ class LibreOfficeProcessTest {
     lateinit var dir: File
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val processes = mutableListOf<ManagedProcess>()
+    private val processes = mutableListOf<DefaultManagedProcess>()
 
     private val profile by lazy { File(dir, "profile") }
     private val presentation by lazy { File(dir, "slides.fodp").apply { writeText(FLAT_PRESENTATION) } }
@@ -78,7 +83,7 @@ class LibreOfficeProcessTest {
         assertFalse(crashed.isAlive)
     }
 
-    private fun start(name: String, restart: RestartPolicy = RestartPolicy.NEVER): ManagedProcess = startManaged(
+    private fun start(name: String, restart: RestartPolicy = RestartPolicy.NEVER): DefaultManagedProcess = startManaged(
         scope, name, officeCommand(profile, presentation), restart = restart, environment = OFFICE_ENV,
         log = File(dir, "$name.log"),
     ).also { processes += it }
@@ -87,7 +92,7 @@ class LibreOfficeProcessTest {
      * Dokument načtený (jeho `.~lock`) → soffice.bin je konečný: první start nového profilu oosplash spouští
      * soffice.bin dvakrát, dřívější PID by mezitím zanikl.
      */
-    private fun awaitOffice(managed: ManagedProcess): ProcessHandle {
+    private fun awaitOffice(managed: DefaultManagedProcess): ProcessHandle {
         var office: ProcessHandle? = null
         waitUntil(30.seconds) {
             office = managed.liveDescendants("soffice.bin").singleOrNull()

@@ -1,11 +1,13 @@
 package cz.petrbalat.klib.process.autoconfigure
 
+import cz.petrbalat.klib.process.ProcessGaveUpEvent
+import cz.petrbalat.klib.process.ProcessRestartedEvent
 import io.micrometer.core.instrument.Counter
 import io.micrometer.core.instrument.MeterRegistry
 import org.springframework.context.event.EventListener
 
 /** Počítadla restartů a vzdání se z událostí skupin. Na Micrometer sahá jen tato třída — bez něj se nenačte. */
-class MicrometerProcessMetrics(registry: MeterRegistry, owner: String) {
+internal class MicrometerProcessMetrics(registry: MeterRegistry, owner: String) {
     private val restarts: Counter = Counter.builder("klib.process.restarts")
         .description("Restarts of managed processes after a crash")
         .tag("owner", owner)

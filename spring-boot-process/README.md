@@ -2,49 +2,55 @@
 
 Správa externích procesů (přehrávače, Chromium, LibreOffice…) pro Spring Boot aplikace — jádro jde použít i bez Springu.
 
-- **`ProcessSpec`** — neměnný popis procesu (příkaz, název, env, pracovní adresář, výstup, `RestartPolicy`,
-  `gracefulStop`); v DSL `processSpec { }`.
-- **`ManagedProcess`** — watchdog s restarty podle `RestartPolicy` (nulování po stabilním běhu); každý běh má vlastní
-  PID namespace, který se při stopu ukončí (SIGTERM → `gracefulStop` → SIGKILL; `Duration.ZERO` = rovnou SIGKILL), rotace logu,
-  `state: StateFlow<ProcessState>`. Nepoužívaný stdin se při startu uzavře, proces dostane EOF.
-- **`ProcessGroup`** — procesy jedné jednotky práce. Název procesu je ve skupině klíčem. `stop()` zastaví navázané
-  cykly a vlastní PID namespaces; lze ho volat i z callbacků `onRestarting` a `onGaveUp`.
-- **`ProcessGroups`** — továrna a registr skupin (`withGroup`, `create`, `find`), pojistka `close()`. Ve Spring Bootu
-  bean z autokonfigurace, který publikuje `ProcessRestartedEvent`
-  a `ProcessGaveUpEvent` (s Micrometerem z nich počítadla `klib.process.restarts` / `klib.process.gave_up`); bez Springu
-  `processGroups { }`. Spring property `owner` identifikuje jen události a metriky.
+Veřejné API je sjednoceno do balíčku `cz.petrbalat.klib.process` jako čisté Kotlin DSL, úzké handly (`ProcessGroups`,
+`ProcessGroup`, `ManagedProcess`, `ProcessCycle`, `IntervalScheduler`) a čtecí výsledky/události (`ProcessResult`,
+`ProcessFailedException`, `ProcessState`, `GiveUp`, `ProcessGaveUpEvent`, `ProcessRestartedEvent`, `Segment`,
+`IntervalHandle`, `EndReason`). Vlastní implementace (`cz.petrbalat.klib.process.internal`) i Spring Boot
+autokonfigurace (`cz.petrbalat.klib.process.autoconfigure`) jsou `internal` — mimo knihovnu je nelze vytvářet ani volat.
+
+- **`ProcessGroups`** — továrna a registr skupin (`withGroup`, `group`, `replaceGroup`, `find`), pojistka `close()`.
+  Ve Spring Bootu bean z autokonfigurace, který publikuje `ProcessRestartedEvent` a `ProcessGaveUpEvent` (s Micrometerem
+  z nich počítadla `klib.process.restarts` / `klib.process.gave_up`); bez Springu `processGroups { }`. Spring property
+  `owner` identifikuje jen události a metriky.
+- **`ProcessGroup`** — procesy jedné jednotky práce (`group.start(name) { }`). Název procesu je ve skupině klíčem.
+  Každý spravovaný proces má watchdog s restarty podle politiky (nulování po stabilním běhu) a vlastní PID namespace,
+  který se při `stop()` ukončí (SIGTERM → `gracefulStop` → SIGKILL; `Duration.ZERO` = rovnou SIGKILL), rotace logu,
+  `state: StateFlow<ProcessState>`. Nepoužívaný stdin se při startu uzavře, proces dostane EOF. `group.stop()` zastaví
+  navázané cykly a vlastní PID namespaces; lze ho volat i z callbacků `onRestarting` a `onGaveUp`.
 - **`runProcess`** — jednorázový příkaz (suspend), souběžné čtení výstupu se stropem, timeout s jistým návratem,
   stdin, `checkSuccess()`. Výchozí je přímé spuštění (timeout a zrušení ukončí jen přímý proces, funguje `sudo`);
-  `isolated = true` ho spustí v PID namespace jako `ManagedProcess` — s příkazem skončí i jeho potomci.
-- **`SegmentCyclePlayer`** — cyklus „proces na N sekund, pak další“; `segment(duration) { }` je popis,
-  co právě hraje, ukazuje `nowPlaying`. Ve skupině `group.playCycle { }` — skončí se skupinou.
-- **`IntervalScheduler<K>`** — intervaly s párovanými `onStart`/`onEnd(EndReason)` se stropem `callbackTimeout`
-  (výchozí 30 s), odolné proti skoku hodin a letnímu času (neautokonfiguruje se, deklaruj `@Bean`).
+  `isolated = true` ho spustí v PID namespace — s příkazem skončí i jeho potomci. Pro navázání na životní cyklus
+  skupiny použij `group.runProcess(…) { … }`.
+- **Cyklus segmentů (`startCycle` / `playCycle` + `segment`)** — cyklus „proces na N sekund, pak další“ na skupině;
+  `segment(duration) { }` je popis, `group.startCycle(...)` spustí cyklus na pozadí s handlem `ProcessCycle`,
+  `group.playCycle(...)` běží v aktuální korutině — oba skončí se skupinou.
+- **`IntervalScheduler<K>`** (`intervalScheduler { }`) — intervaly s párovanými `onStart`/`onEnd(EndReason)` se stropem
+  `callbackTimeout` (výchozí 30 s), odolné proti skoku hodin a letnímu času (neautokonfiguruje se, deklaruj `@Bean`).
 
 ```mermaid
 flowchart TB
     app(["Aplikace"])
 
-    subgraph auto["autokonfigurace (jen s klib.process.owner)"]
+    subgraph auto["autokonfigurace (internal, jen s klib.process.owner)"]
         bean["bean ProcessGroups<br/>+ ProcessEventPublisher"]
         evt(["ProcessRestartedEvent<br/>ProcessGaveUpEvent"])
     end
 
-    subgraph core["jádro (bez Springu)"]
-        PGs["<b>ProcessGroups</b><br/>továrna + registr"]
+    subgraph core["DSL + jádro (bez Springu)"]
+        PGs["<b>ProcessGroups</b><br/>withGroup / group / replaceGroup"]
         PG["<b>ProcessGroup</b><br/>logická skupina"]
         MP["<b>ManagedProcess</b><br/>watchdog + PID namespace<br/>state: StateFlow"]
         run["<b>runProcess</b><br/>přímý příkaz<br/>(timeout, stdin)"]
     end
 
-    subgraph upper["nad jádrem (bez autokonfigurace)"]
-        cyc["<b>SegmentCyclePlayer</b><br/>proces na N s, pak další"]
+    subgraph upper["nad skupinou / bez autokonfigurace"]
+        cyc["<b>ProcessCycle</b><br/>proces na N s, pak další"]
         sch["<b>IntervalScheduler&lt;K&gt;</b><br/>onStart / onEnd + callbackTimeout"]
     end
 
     os[["OS proces + potomci"]]
 
-    app -->|"withGroup(id) { }"| PGs
+    app -->|"withGroup / group / replaceGroup"| PGs
     bean --- PGs
     PGs -->|"vytvoří a eviduje"| PG
     PG -->|"start(name) { }"| MP
@@ -58,10 +64,10 @@ flowchart TB
 
     app -->|"suspend"| run
     run --> os
-    PG -->|"playCycle { }"| cyc
+    PG -->|"startCycle / playCycle"| cyc
     cyc -->|"každý segment"| MP
     sch -.->|"callbacky"| app
-    app -->|"@Bean"| sch
+    app -->|"@Bean intervalScheduler { }"| sch
 
     classDef spring fill:#e8f5e9,stroke:#2e7d32,color:#1b5e20
     classDef kore fill:#e3f2fd,stroke:#1565c0,color:#0d47a1
@@ -87,8 +93,7 @@ klib.process.graceful-stop=5s
 klib.process.shutdown-timeout=8s
 ```
 
-Výchozí hodnoty `klib.process.*` dosazuje DSL `group.start(name) { }`; `group.start(spec: ProcessSpec)` bere spec tak,
-jak je.
+Výchozí hodnoty `klib.process.*` dosazuje DSL `group.start(name) { }`.
 
 ## Použití
 
@@ -121,6 +126,7 @@ val seconds = runProcess("ffprobe", "-v", "error", "-show_entries", "format=dura
 runProcess(sudo("/usr/bin/systemctl", "restart", "display")) { timeout = 20.seconds }.checkSuccess()
 
 // interval s párovaným koncem
+val scheduler = intervalScheduler<Int> { callbackTimeout = 1.hours }
 scheduler.schedule(action.id, action.start, action.end) {
     awaitReady { downloads.await(action) }
     onStart { handle -> conflicts.preempt(action, handle); runner.start(action) }
@@ -131,7 +137,7 @@ scheduler.schedule(action.id, action.start, action.end) {
 }
 
 @EventListener
-fun onGaveUp(event: ProcessGaveUpEvent) { /* event.groupId, event.giveUp */ }
+fun onGaveUp(event: ProcessGaveUpEvent) { /* event.groupId, event.giveUp (name, restarts, logFile) */ }
 
 @EventListener
 fun onRestarted(event: ProcessRestartedEvent) { /* event.groupId, event.name, event.restarts, event.exitCode */ }
@@ -142,7 +148,7 @@ při vypnutí `groups.close()`. `owner` v Spring konfiguraci slouží pouze jako
 
 ## Spravované procesy: povinný PID namespace
 
-Každý `ManagedProcess` i segment cyklu běží na Linuxu výhradně přes
+Každý spravovaný proces i segment cyklu běží na Linuxu výhradně přes
 `unshare --user --map-current-user --pid --fork --kill-child --mount-proc /usr/bin/tini -g -- <příkaz>`. Není to volitelný DSL
 přepínač. Vyžaduje `unshare` z `util-linux`, spustitelný `/usr/bin/tini` a runtime, který povolí user/PID namespaces.
 `tini` je PID 1 uvnitř namespace; při jeho konci jádro uklidí i potomky odpojené přes `setsid`, bez hledání v `/proc`
@@ -151,11 +157,11 @@ nebo env tagů.
 Při `stop()` posílá knihovna SIGTERM přímo vnitřnímu `tini -g` a čeká po `gracefulStop`; při timeoutu zabije wrapper
 `unshare`, takže `--kill-child` ukončí namespace SIGKILL. `Duration.ZERO` wrapper ukončí rovnou. Debian util-linux
 2.41.5 ignoruje SIGTERM poslaný wrapperu a nepředává ho. Konec hlavního programu vždy ukončí i jeho potomky — včetně
-launcheru s `RestartPolicy.NEVER`, který dříve mohl nechat odpojené procesy běžet.
+launcheru s `noRestart()`, který dříve mohl nechat odpojené procesy běžet.
 
-Spring autokonfigurace po startu spustí `checkPidNamespaceSupport()` (stejný `unshare … true`); když runtime namespace
+Spring autokonfigurace po startu interně ověří podporu PID namespace (stejný `unshare … true`); když runtime namespace
 nepovolí, zaloguje ERROR `Managed processes will not start`. Aplikaci záměrně neshodí — AOT trénink v `docker build`
-běží s výchozím seccompem, kde `unshare --user` končí `EPERM`. Bez Springu lze funkci zavolat ručně.
+běží s výchozím seccompem, kde `unshare --user` končí `EPERM`.
 
 `--kill-child` váže procesy na wrapper `unshare`, ne přímo na JVM. Samotný pád JVM proto namespace nezastaví, pokud
 wrapper stále žije; v CDC je úklid navázán na zastavení celého kontejneru.
@@ -171,7 +177,7 @@ k tomu omezuje user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`
 
 Mapování `--map-current-user` neukazuje doplňkové GID jako názvy zařízení (`id -Gn` vracelo `nogroup`), ale test
 skutečných oprávnění potvrdil čtení souboru `root:video`. To samo o sobě neověřuje přístup k zařízením. Testovací image
-nemá Wayland ani hardware. Na RPi s CDC (2026-11-08) ověřeno přehrávání videa (mpv), Chromia i LibreOffice
+ nemá Wayland ani hardware. Na RPi s CDC (2026-11-08) ověřeno přehrávání videa (mpv), Chromia i LibreOffice
 v namespace — Wayland, GPU a user namespace fungují.
 
 `runProcess` je ve výchozím stavu přímé spuštění mimo PID namespace, aby zůstaly funkční krátké systémové příkazy

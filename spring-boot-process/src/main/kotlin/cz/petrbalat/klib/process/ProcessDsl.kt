@@ -1,5 +1,11 @@
 package cz.petrbalat.klib.process
 
+import cz.petrbalat.klib.process.internal.DEFAULT_MAX_LOG_BYTES
+import cz.petrbalat.klib.process.internal.ProcessDefaults
+import cz.petrbalat.klib.process.internal.ProcessOutput
+import cz.petrbalat.klib.process.internal.ProcessSpec
+import cz.petrbalat.klib.process.internal.RestartPolicy
+import cz.petrbalat.klib.process.internal.defaultName
 import java.io.File
 import kotlin.time.Duration
 
@@ -56,7 +62,7 @@ fun sudo(command: List<String>): List<String> = listOf("sudo", "-n") + command
 fun sudo(executable: String, vararg args: String, block: CommandBuilder.() -> Unit = {}): List<String> =
     sudo(command(executable, *args, block = block))
 
-/** Společné části popisu procesu — [ProcessSpecBuilder] (s restartem) i segmentu cyklu (bez něj). */
+/** Společné části popisu procesu — [ProcessSpecBuilder] (s restartem) i [SegmentBuilder] (bez něj). */
 @ProcessDsl
 abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration) {
     /** null = název binárky */
@@ -65,9 +71,9 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
     /** null = pracovní adresář JVM */
     var workingDirectory: File? = null
 
-    protected var outputResolver: (String) -> ProcessOutput = { ProcessOutput.Discard }
+    internal var outputResolver: (String) -> ProcessOutput = { ProcessOutput.Discard }
 
-    var output: ProcessOutput
+    internal var output: ProcessOutput
         get() = outputResolver(name.orEmpty())
         set(value) {
             outputResolver = { value }
@@ -96,8 +102,13 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
     }
 
     /** stdout+stderr do [file] s rotací při (re)startu */
-    fun logTo(file: File, maxBytes: Long = ProcessOutput.ToFile.DEFAULT_MAX_BYTES) {
+    fun logTo(file: File, maxBytes: Long = DEFAULT_MAX_LOG_BYTES) {
         output = ProcessOutput.ToFile(file, maxBytes)
+    }
+
+    /** zahodí výstup procesu do `/dev/null` (přepíše předchozí `logTo`/`logToFile`) */
+    fun discardOutput() {
+        output = ProcessOutput.Discard
     }
 
     internal fun spec(restart: RestartPolicy): ProcessSpec {
@@ -118,7 +129,7 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
 /** Popis procesu s watchdogem; výchozí hodnoty z [ProcessDefaults] (ve skupině z `klib.process.*`). */
 @ProcessDsl
 open class ProcessSpecBuilder internal constructor(defaults: ProcessDefaults) : CommonProcessBuilder(defaults.gracefulStop) {
-    var restart: RestartPolicy = defaults.restart
+    internal var restart: RestartPolicy = defaults.restart
 
     /** úprava kopie aktuální politiky */
     fun restart(block: RestartPolicyBuilder.() -> Unit) {
@@ -141,5 +152,6 @@ class RestartPolicyBuilder internal constructor(base: RestartPolicy) {
     internal fun build() = RestartPolicy(maxRestarts, delay, stableRun)
 }
 
-/** Znovupoužitelný popis procesu (mimo skupinu) — `ManagedProcess(processSpec { … }, scope)`. */
-fun processSpec(block: ProcessSpecBuilder.() -> Unit): ProcessSpec = ProcessSpecBuilder(ProcessDefaults()).apply(block).build()
+/** Znovupoužitelný popis procesu pro interní testy. */
+internal fun processSpec(block: ProcessSpecBuilder.() -> Unit): ProcessSpec =
+    ProcessSpecBuilder(ProcessDefaults()).apply(block).build()

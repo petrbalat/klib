@@ -1,7 +1,8 @@
 package cz.petrbalat.klib.process.autoconfigure
 
 import cz.petrbalat.klib.process.ProcessGroups
-import cz.petrbalat.klib.process.checkPidNamespaceSupport
+import cz.petrbalat.klib.process.internal.DefaultProcessGroups
+import cz.petrbalat.klib.process.internal.checkPidNamespaceSupport
 import io.micrometer.core.instrument.MeterRegistry
 import org.slf4j.LoggerFactory
 import org.springframework.boot.ApplicationRunner
@@ -26,19 +27,19 @@ import kotlin.time.toKotlinDuration
 // bez owner se nezapne — slouží jako identifikátor metrik a událostí
 @ConditionalOnProperty("klib.process.owner")
 @EnableConfigurationProperties(ProcessProperties::class)
-class ProcessAutoConfiguration {
+internal class ProcessAutoConfiguration {
 
     /**
      * Destroy = odvozené `close()` (AutoCloseable), záměrně ne `SmartLifecycle`: `Lifecycle.stop()` běží před
      * `@PreDestroy` aplikace a zabil by procesy dřív, než je aplikace zastaví sama. Destroy callback běží až po
      * beanech, které na registru závisí → je jen pojistkou pro skupiny, které aplikace nezastavila.
      */
-    @Bean
+    @Bean("processGroups")
     @ConditionalOnMissingBean
     fun processGroups(
         properties: ProcessProperties,
         publisher: ApplicationEventPublisher,
-    ): ProcessGroups = ProcessGroups(
+    ): ProcessGroups = DefaultProcessGroups(
         defaults = properties.toDefaults(),
         listener = ProcessEventPublisher(publisher, properties.owner),
         shutdownTimeout = properties.shutdownTimeout.toKotlinDuration(),
@@ -48,7 +49,7 @@ class ProcessAutoConfiguration {
      * Kontrola namespace po startu — jen ERROR do logu, ne pád: AOT trénink v `docker build` běží s výchozím
      * seccompem, kde `unshare --user` neprojde, a klient má i bez akcí hlásit stav na server.
      */
-    @Bean
+    @Bean("pidNamespaceStartupCheck")
     fun pidNamespaceStartupCheck() = ApplicationRunner {
         runCatching { checkPidNamespaceSupport() }.onFailure {
             LoggerFactory.getLogger(ProcessAutoConfiguration::class.java)
@@ -58,11 +59,12 @@ class ProcessAutoConfiguration {
 
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnClass(MeterRegistry::class)
-    class MetricsConfiguration {
+    internal class MetricsConfiguration {
 
-        @Bean
+        @Bean("processMetrics")
         @ConditionalOnBean(MeterRegistry::class)
         @ConditionalOnMissingBean
-        fun processMetrics(registry: MeterRegistry, properties: ProcessProperties) = MicrometerProcessMetrics(registry, properties.owner)
+        fun processMetrics(registry: MeterRegistry, properties: ProcessProperties) =
+            MicrometerProcessMetrics(registry, properties.owner)
     }
 }

@@ -1,14 +1,13 @@
 package cz.petrbalat.klib.process.autoconfigure
 
-import cz.petrbalat.klib.process.RequiresPidNamespace
+import cz.petrbalat.klib.process.ProcessGaveUpEvent
 import cz.petrbalat.klib.process.ProcessGroups
 import cz.petrbalat.klib.process.ProcessState
-import cz.petrbalat.klib.process.RestartPolicy
+import cz.petrbalat.klib.process.RequiresPidNamespace
 import cz.petrbalat.klib.process.await
+import cz.petrbalat.klib.process.internal.RestartPolicy
 import cz.petrbalat.klib.process.isPidAlive
-import cz.petrbalat.klib.process.start
 import cz.petrbalat.klib.process.waitUntil
-import cz.petrbalat.klib.process.withGroup
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import jakarta.annotation.PreDestroy
@@ -63,7 +62,7 @@ class ProcessAutoConfigurationTest {
             assertEquals(File("/tmp/klib-logs"), defaults.logsDirectory)
             assertEquals("it-test", context.getBean(ProcessProperties::class.java).owner)
 
-            val group = context.getBean(ProcessGroups::class.java).create("g", scope)
+            val group = context.getBean(ProcessGroups::class.java).group("g", scope)
             assertEquals(File("/tmp/klib-logs/x.log"), group.logFile("x"))
         }
     }
@@ -83,7 +82,7 @@ class ProcessAutoConfigurationTest {
     fun `zavření kontextu zastaví skupinu, kterou aplikace nezastavila`() {
         lateinit var pid: Number
         runner.run { context ->
-            val process = context.getBean(ProcessGroups::class.java).create("forgotten", scope)
+            val process = context.getBean(ProcessGroups::class.java).group("forgotten", scope)
                 .start { command("sleep", "1000") }
             pid = assertIs<ProcessState.Running>(process.state.value).pid
             assertTrue(isPidAlive(pid.toLong()))
@@ -108,7 +107,7 @@ class ProcessAutoConfigurationTest {
             val groups = context.getBean(ProcessGroups::class.java)
             val listener = context.getBean(GaveUpListener::class.java)
 
-            val crashing = groups.create("crash-1", scope)
+            val crashing = groups.group("crash-1", scope)
             crashing.start("player") {
                 command("sh", "-c", "exit 1")
                 restart { maxRestarts = 1; delay = 10.milliseconds }
@@ -133,7 +132,7 @@ class ProcessAutoConfigurationTest {
     fun `registr skupin - find a groups, po stop skupina zmizí`() {
         runner.run { context ->
             val groups = context.getBean(ProcessGroups::class.java)
-            val group = groups.create("reg-1", scope)
+            val group = groups.group("reg-1", scope)
             assertEquals(group, groups.find("reg-1"))
             assertEquals(setOf("reg-1"), groups.groups.value.keys)
 
@@ -141,7 +140,7 @@ class ProcessAutoConfigurationTest {
             assertNull(groups.find("reg-1"))
             groups.groups.await { it.isEmpty() }
             // id je po stop znovu volné
-            assertNotNull(groups.create("reg-1", scope))
+            assertNotNull(groups.group("reg-1", scope))
         }
     }
 
@@ -151,7 +150,7 @@ class ProcessAutoConfigurationTest {
         runner.run { context ->
             val groups = context.getBean(ProcessGroups::class.java)
             val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            val group = groups.create("action-42", actionScope)
+            val group = groups.group("action-42", actionScope)
             val process = group.start { command("sleep", "1000") }
             val pid = assertIs<ProcessState.Running>(process.state.value).pid
 
@@ -160,7 +159,7 @@ class ProcessAutoConfigurationTest {
             assertTrue(group.isStopped)
             assertFalse(isPidAlive(pid))
             // id je znovu volné
-            assertNotNull(groups.create("action-42", scope))
+            assertNotNull(groups.group("action-42", scope))
         }
     }
 
@@ -171,7 +170,7 @@ class ProcessAutoConfigurationTest {
 
         runner.withBean(MeterRegistry::class.java, { SimpleMeterRegistry() }).run { context ->
             assertNotNull(context.getBean(MicrometerProcessMetrics::class.java))
-            val group = context.getBean(ProcessGroups::class.java).create("m-1", scope)
+            val group = context.getBean(ProcessGroups::class.java).group("m-1", scope)
             group.start {
                 command("sh", "-c", "exit 1")
                 restart { maxRestarts = 2; delay = 10.milliseconds }
@@ -191,7 +190,7 @@ class ProcessAutoConfigurationTest {
             val listener = context.getBean(StoppingGaveUpListener::class.java)
 
             // aplikace po vyčerpání restartů ukončí akci a ukáže chybovou obrazovku
-            val group = groups.create("gave-up-stop", scope)
+            val group = groups.group("gave-up-stop", scope)
             val started = CompletableFuture<Unit>()
             val starter = thread(isDaemon = true) {
                 runCatching { group.start { command("sh", "-c", "exit 1"); noRestart() } }
@@ -239,7 +238,7 @@ class ProcessAutoConfigurationTest {
         private lateinit var pid: Number
 
         fun start() {
-            val process = groups.create("owned", recorder.scope).start { command("sleep", "1000") }
+            val process = groups.group("owned", recorder.scope).start { command("sleep", "1000") }
             pid = assertIs<ProcessState.Running>(process.state.value).pid
         }
 

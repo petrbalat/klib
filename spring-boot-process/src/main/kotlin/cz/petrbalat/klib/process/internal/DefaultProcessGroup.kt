@@ -1,14 +1,27 @@
-package cz.petrbalat.klib.process
+package cz.petrbalat.klib.process.internal
 
 import cz.petrbalat.klib.jdk.virtualThreadDispatcher
+import cz.petrbalat.klib.process.GiveUp
+import cz.petrbalat.klib.process.GroupProcessBuilder
+import cz.petrbalat.klib.process.ManagedProcess
+import cz.petrbalat.klib.process.ProcessCycle
+import cz.petrbalat.klib.process.ProcessGroup
+import cz.petrbalat.klib.process.ProcessResult
+import cz.petrbalat.klib.process.ProcessState
+import cz.petrbalat.klib.process.RunProcessBuilder
+import cz.petrbalat.klib.process.Segment
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,25 +35,16 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.seconds
 
-/** Výchozí nastavení procesů skupin (z `klib.process.*`). */
-data class ProcessDefaults(
-    val restart: RestartPolicy = RestartPolicy(),
-    val gracefulStop: Duration = 5.seconds,
-    /** základ pro [ProcessGroup.logFile]; null = aplikace si cesty k logům určuje sama */
-    val logsDirectory: File? = null,
-)
-
-/** Háčky, které skupině předává [ProcessGroups]. */
+/** Háčky, které skupině předává [DefaultProcessGroups]. */
 internal interface ProcessGroupListener {
     fun restarted(group: ProcessGroup, name: String, restarting: ProcessState.Restarting) {}
     fun gaveUp(group: ProcessGroup, giveUp: GiveUp) {}
     fun stopped(group: ProcessGroup) {}
 }
 
-/** Kontext práce navázané na skupinu (cyklus) — [ProcessGroup.stop] zevnitř ní (whilePlaying) nečeká sám na sebe. */
-internal class GroupWork(val group: ProcessGroup) : AbstractCoroutineContextElement(Key) {
+/** Kontext práce navázané na skupinu (cyklus) — [DefaultProcessGroup.stop] zevnitř ní (whilePlaying) nečeká sám na sebe. */
+internal class GroupWork(val group: DefaultProcessGroup) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<GroupWork>
 }
 
@@ -51,22 +55,19 @@ internal class ProcessHooks(
 )
 
 /**
- * Procesy jedné jednotky práce (instance akce, ladicí běh…); jejich watchdogy běží ve [scope]. [stop] zastaví
- * spuštěné procesy a navázanou práci. Každý spravovaný proces má vlastní PID namespace.
- * Vytváří jen [ProcessGroups] — restart a vzdání se watchdogu předá jeho [ProcessGroupsListener].
+ * Procesy jedné jednotky práce; jejich watchdogy běží ve [scope]. [stop] zastaví spuštěné procesy a navázanou práci.
  */
-@ProcessDsl
-class ProcessGroup internal constructor(
-    val id: String,
+internal class DefaultProcessGroup(
+    override val id: String,
     private val scope: CoroutineScope,
-    internal val defaults: ProcessDefaults,
+    val defaults: ProcessDefaults,
     private val listener: ProcessGroupListener,
-) {
+) : ProcessGroup {
 
     private val logger = LoggerFactory.getLogger(javaClass)
 
-    /** podle [ManagedProcess.name] — proces po GaveUp / stop nahradí nový stejného názvu */
-    private val processes = ConcurrentHashMap<String, ManagedProcess>()
+    /** podle [DefaultManagedProcess.name] — proces po GaveUp / stop nahradí nový stejného názvu */
+    private val processes = ConcurrentHashMap<String, DefaultManagedProcess>()
 
     /** práce navázaná na skupinu (cykly segmentů, jednorázové příkazy) — stop() ji zruší a počká na její konec */
     private val attached: MutableSet<Job> = ConcurrentHashMap.newKeySet()
@@ -80,10 +81,10 @@ class ProcessGroup internal constructor(
     private val _state = MutableStateFlow<Map<String, ProcessState>>(emptyMap())
 
     /** stav procesů skupiny podle [ManagedProcess.name]; Stopped procesy zůstávají do [stop] skupiny */
-    val state: StateFlow<Map<String, ProcessState>> = _state.asStateFlow()
+    override val state: StateFlow<Map<String, ProcessState>> = _state.asStateFlow()
 
     @Volatile
-    var isStopped: Boolean = false
+    override var isStopped: Boolean = false
         private set
 
     /** dokončení [stop] — souběžný volající na něj počká */
@@ -94,33 +95,30 @@ class ProcessGroup internal constructor(
 
     /**
      * Konec [scope] bez [stop] (zrušený job akce) skupinu zastaví a odebere ji z registru.
-     * Volá jen `ProcessGroups` po zápisu do registru: dřív by duplicitní id zabilo procesy živé skupiny.
+     * Volá jen `DefaultProcessGroups` po zápisu do registru: dřív by duplicitní id zabilo procesy živé skupiny.
      */
-    internal fun stopOnScopeCompletion() {
+    fun stopOnScopeCompletion() {
         val job = scope.coroutineContext[Job] ?: return
         // handler musí být rychlý a neblokující → stop mimo zrušený scope
         scopeCompletion = job.invokeOnCompletion { CoroutineScope(Dispatchers.IO).launch { stop() } }
     }
 
     /** `<logsDirectory>/<name>.log`; vyžaduje `klib.process.logs-directory` */
-    fun logFile(name: String): File =
+    override fun logFile(name: String): File =
         File(checkNotNull(defaults.logsDirectory) { "klib.process.logs-directory is not set" }, "$name.log")
 
-    /**
-     * Spustí [ManagedProcess] s watchdogem. [spec] je úplný — výchozí hodnoty
-     * `klib.process.*` ([ProcessDefaults]) dosazuje až DSL `start(name) { }`. Název je ve skupině klíčem: běžící
-     * proces stejného názvu → [IllegalStateException] (stav skupiny by se přepisoval); proces po GaveUp nebo zastavení
-     * nový stejného názvu nahradí.
-     */
-    fun start(spec: ProcessSpec): ManagedProcess = start(spec, ProcessHooks())
+    override fun start(name: String?, block: GroupProcessBuilder.() -> Unit): ManagedProcess {
+        val builder = GroupProcessBuilder(defaults.logsDirectory, defaults).apply { this.name = name }.apply(block)
+        return start(builder.build(), builder.hooks())
+    }
 
-    internal fun start(spec: ProcessSpec, hooks: ProcessHooks): ManagedProcess = synchronized(lock) {
+    fun start(spec: ProcessSpec, hooks: ProcessHooks = ProcessHooks()): DefaultManagedProcess = synchronized(lock) {
         check(!isStopped) { "Process group $id is stopped" }
         val name = spec.name
-        val previous: ManagedProcess? = processes[name]
+        val previous: DefaultManagedProcess? = processes[name]
         check(previous?.isRunning != true) { "Process $name is already running in group $id — use a different name" }
-        lateinit var process: ManagedProcess
-        process = ManagedProcess(spec, scope) { s ->
+        lateinit var process: DefaultManagedProcess
+        process = DefaultManagedProcess(spec, scope) { s ->
             // nahrazený proces (doběhnutý finally po stop) stav nového nepřepíše
             if (processes[name] === process) {
                 _state.update { it + (name to s) }
@@ -129,13 +127,16 @@ class ProcessGroup internal constructor(
                         listener.restarted(this, name, s)
                         hooks.restarting(s)
                     }
+
                     is ProcessState.GaveUp -> {
-                        val giveUp = GiveUp(process.spec, s.restarts)
+                        val logFile = (process.spec.output as? ProcessOutput.ToFile)?.file
+                        val giveUp = GiveUp(process.spec.name, s.restarts, logFile)
                         notify {
                             listener.gaveUp(this, giveUp)
                             hooks.gaveUp(giveUp)
                         }
                     }
+
                     else -> {}
                 }
             }
@@ -151,11 +152,41 @@ class ProcessGroup internal constructor(
         process
     }
 
+    override suspend fun runProcess(executable: String, vararg args: String, block: RunProcessBuilder.() -> Unit): ProcessResult =
+        runProcess(listOf(executable) + args, block)
+
+    override suspend fun runProcess(command: List<String>, block: RunProcessBuilder.() -> Unit): ProcessResult {
+        val builder = RunProcessBuilder().apply(block)
+        return coroutineScope {
+            val task: Deferred<ProcessResult> = async(start = CoroutineStart.LAZY) { builder.run(command) }
+            check(attach(task)) { "Process group $id is stopped" }
+            task.start()
+            task.await()
+        }
+    }
+
+    override fun startCycle(
+        name: String,
+        minSegment: Duration,
+        emptyRetry: Duration,
+        segments: suspend () -> List<Segment>,
+    ): ProcessCycle = SegmentCyclePlayer(scope, minSegment, this).also { it.start(name, emptyRetry, segments) }
+
+    override suspend fun playCycle(
+        name: String,
+        minSegment: Duration,
+        emptyRetry: Duration,
+        segments: suspend () -> List<Segment>,
+    ) {
+        val group = this
+        coroutineScope { SegmentCyclePlayer(this, minSegment, group).start(name, emptyRetry, segments) }
+    }
+
     /**
      * Naváže [job] (cyklus segmentů nebo jednorázový příkaz) na skupinu: [stop] ho zruší a počká na něj. Zastavená
      * skupina job rovnou zruší a vrací false.
      */
-    internal fun attach(job: Job): Boolean {
+    fun attach(job: Job): Boolean {
         synchronized(lock) {
             if (isStopped) {
                 job.cancel()
@@ -167,12 +198,7 @@ class ProcessGroup internal constructor(
         return true
     }
 
-    /**
-     * Stop navázaných cyklů a všech spuštěných procesů. Doběhne i ve
-     * zrušené korutině (úklid ve `finally` jobu akce). Opakované volání se vrátí, až první stop doběhne (i souběžné
-     * se zastavením po konci scope) — kromě volání zevnitř navázaného cyklu, viz [awaitStopped].
-     */
-    suspend fun stop() {
+    override suspend fun stop() {
         // počká na rozběhnutý start() — po zámku už každý spuštěný proces má watchdog a další start selže
         val first: Boolean = synchronized(lock) {
             if (isStopped) {
@@ -193,7 +219,7 @@ class ProcessGroup internal constructor(
                 // nejdřív cykly — jinak by po zastavení procesů spustily další segment;
                 // stop() zevnitř cyklu (whilePlaying) na něj nečeká — čekal by sám na sebe
                 attached.forEach { it.cancel() }
-                if (currentCoroutineContext()[GroupWork]?.group !== this@ProcessGroup) attached.toList().joinAll()
+                if (currentCoroutineContext()[GroupWork]?.group !== this@DefaultProcessGroup) attached.toList().joinAll()
                 // souběžně — jinak N × gracefulStop přeleze shutdownTimeout
                 processes.values.map { launch { it.stop() } }.joinAll()
             }
@@ -210,7 +236,7 @@ class ProcessGroup internal constructor(
 
     /**
      * Souběžný stop počká na první — jinak by se volající vrátil s běžícími procesy. Nečeká zevnitř
-     * navázaného cyklu (první stop joinuje cyklus, např. z whilePlaying), čekal by sám na sebe.
+     * navázého cyklu (první stop joinuje cyklus, např. z whilePlaying), čekal by sám na sebe.
      */
     private suspend fun awaitStopped() {
         if (currentCoroutineContext()[GroupWork]?.group === this) return

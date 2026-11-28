@@ -1,10 +1,10 @@
-package cz.petrbalat.klib.process
+package cz.petrbalat.klib.process.internal
 
 import kotlin.time.Duration
 
 /**
  * Počítadlo restartů watchdogu podle [RestartPolicy] — rozhodnutí „restartovat / vzdát se / vynulovat“
- * bez procesů a času, testovatelné jednotkově. Jedna instance na jedno spuštění [ManagedProcess.start].
+ * bez procesů a času, testovatelné jednotkově. Jedna instance na jedno spuštění [DefaultManagedProcess.start].
  */
 internal class RestartBudget(private val policy: RestartPolicy) {
 

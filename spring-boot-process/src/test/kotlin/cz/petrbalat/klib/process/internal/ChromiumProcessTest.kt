@@ -1,4 +1,9 @@
-package cz.petrbalat.klib.process
+package cz.petrbalat.klib.process.internal
+
+import cz.petrbalat.klib.process.ProcessState
+import cz.petrbalat.klib.process.RequiresDockerTestImage
+import cz.petrbalat.klib.process.await
+import cz.petrbalat.klib.process.waitUntil
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,7 +33,7 @@ class ChromiumProcessTest {
     lateinit var dir: File
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val processes = mutableListOf<ManagedProcess>()
+    private val processes = mutableListOf<DefaultManagedProcess>()
 
     @AfterEach
     fun tearDown() {
@@ -99,7 +104,7 @@ class ChromiumProcessTest {
         profile: File,
         gracefulStop: Duration = 10.seconds,
         restart: RestartPolicy = RestartPolicy.NEVER,
-    ): ManagedProcess = startManaged(
+    ): DefaultManagedProcess = startManaged(
         scope, name, chromiumCommand(profile), gracefulStop, restart, log = File(dir, "$name.log"),
     ).also { processes += it }
 
