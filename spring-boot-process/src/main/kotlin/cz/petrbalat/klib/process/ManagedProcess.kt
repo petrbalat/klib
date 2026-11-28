@@ -1,5 +1,6 @@
 package cz.petrbalat.klib.process
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -9,7 +10,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -123,15 +126,23 @@ class ManagedProcess(
         @Volatile
         private var job: Job? = null
 
-        /** watchdog běží a nevzdal se */
-        val isRunning: Boolean get() = job?.isActive == true && !gaveUp
+        @Volatile
+        private var starting = false
+
+        /** watchdog běží (včetně prvního startu a zastavování během gracefulStop) a nevzdal se */
+        val isRunning: Boolean get() = starting || (job?.isCompleted == false && !gaveUp)
 
         @OptIn(ExperimentalCoroutinesApi::class, DelicateCoroutinesApi::class)
         fun start() {
-            val first: Process = launchProcess(restarts = 0)
-            // ATOMIC: finally proběhne i ve zrušeném scope, callback ale neběží pod startovacími zámky volajícího.
-            job = scope.launch(Dispatchers.IO + CoroutineName("watchdog-${spec.name}"), CoroutineStart.ATOMIC) {
-                watch(first)
+            starting = true
+            try {
+                val first: Process = launchProcess(restarts = 0)
+                // ATOMIC: finally proběhne i ve zrušeném scope, callback ale neběží pod startovacími zámky volajícího.
+                job = scope.launch(Dispatchers.IO + CoroutineName("watchdog-${spec.name}"), CoroutineStart.ATOMIC) {
+                    watch(first)
+                }
+            } finally {
+                starting = false
             }
         }
 
@@ -159,10 +170,12 @@ class ManagedProcess(
                         }
                         proc.exitValue()
                     }
+                    currentCoroutineContext().ensureActive()
                     val restarts: Int = budget.next() ?: return giveUp(budget.restarts)
                     setState(ProcessState.Restarting(restarts, exitCode))
                     logger.info("Restarting process {} (#{}) in {}", spec.name, restarts, budget.delay)
                     delay(budget.delay)
+                    currentCoroutineContext().ensureActive()
                     next = relaunch(restarts)
                 }
             } finally {
@@ -191,6 +204,8 @@ class ManagedProcess(
         /** selhání spuštění (chybějící binárka) je další pokus, ne konec watchdogu */
         private fun relaunch(restarts: Int): Process? = try {
             launchProcess(restarts)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logger.error("Restart of process ${spec.name} failed", e)
             null
@@ -216,7 +231,9 @@ class ManagedProcess(
             process = launched.process
             runCatching { launched.process.outputStream.close() }
                 .onFailure { logger.warn("Could not close stdin of process ${spec.name}", it) }
-            setState(ProcessState.Running(launched.process.pid(), restarts))
+            if (restarts == 0 || job?.isCancelled != true) {
+                setState(ProcessState.Running(launched.process.pid(), restarts))
+            }
             logger.info("Process {} started, PID {}", spec.name, launched.process.pid())
             return launched.process
         }

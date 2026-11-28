@@ -13,7 +13,9 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -68,7 +70,7 @@ class IntervalScheduler<K : Any>(
      * Naplánovaný interval: [running] (onStart už proběhl) + [replaced] (zrušen kvůli
      * replace-on-reschedule, ne definitivně). AtomicBoolean — nastavují se z jiných vláken.
      */
-    private inner class Interval(val id: K) : IntervalHandle {
+    private inner class Interval(val id: K, private val previousJobs: List<Job>) : IntervalHandle {
         lateinit var job: Job
         val running = AtomicBoolean(false)
         val replaced = AtomicBoolean(false)
@@ -77,6 +79,7 @@ class IntervalScheduler<K : Any>(
             // remove(id, this) — novější verzi téhož id (replace) nechá být
             synchronized(lock) { intervals.remove(id, this) }
             job.cancel(CancellationException("Interval $id preempted"))
+            previousJobs.joinAll()
             job.join()
         }
     }
@@ -90,6 +93,9 @@ class IntervalScheduler<K : Any>(
     // invokeOnCompletion variantou remove(key, value) — neodstraní novější
     // záznam, pokud byl id mezitím nahrazen (replace-on-reschedule).
     private val intervals = ConcurrentHashMap<K, Interval>()
+
+    // Všechny dosud nedoběhlé joby pro id (včetně dobíhajícího onEnd po cancel/skip/replace) — přístup pod [lock].
+    private val jobs = HashMap<K, MutableSet<Job>>()
 
     /** nastavený před zrušením scope — konec intervalů pak hlásí [EndReason.Shutdown] */
     private val shuttingDown = AtomicBoolean(false)
@@ -144,23 +150,29 @@ class IntervalScheduler<K : Any>(
             return
         }
 
-        val interval = Interval(id)
+        val previousJobs: List<Job> = jobs[id]?.toList().orEmpty()
+        val interval = Interval(id, previousJobs)
         // LAZY: job odstartuje až po zápisu do mapy — bleskově dokončený job by
         // jinak mohl přes invokeOnCompletion „odstranit" záznam dřív, než tam je.
         // Ve zrušeném scope (po shutdown) je ale job dokončený už teď — proto níže
         // nejdřív zápis, pak invokeOnCompletion (na dokončeném jobu proběhne hned).
         interval.job = scope.launch(CoroutineName("interval-$id"), start = CoroutineStart.LAZY) {
-            // Při replace počkej na úplné doběhnutí starého intervalu (včetně onEnd).
-            // Cancel event starého plánu tak nikdy nepředběhne start nového —
-            // jinak by mohl zabít proces, který nový plán právě spustil.
-            previous?.job?.join()
+            // Počkej na úplné doběhnutí všech předchozích jobů téhož id (včetně onEnd po cancel/skip/replace).
+            previousJobs.joinAll()
+            coroutineContext.ensureActive()
             delayUntil(start)
 
-            val ready: Boolean = if (end == null) {
-                awaitReady()
-                true
-            } else {
-                awaitReadyBefore(end, awaitReady)
+            val ready: Boolean = try {
+                if (end == null) {
+                    awaitReady()
+                    true
+                } else {
+                    awaitReadyBefore(end, awaitReady)
+                }
+            } catch (e: Throwable) {
+                coroutineContext.ensureActive()
+                logger.error("awaitReady of interval $id failed", e)
+                return@launch
             }
             if (!ready) {
                 logger.info("Interval {} skipped — not ready before its end {}", id, end)
@@ -194,9 +206,8 @@ class IntervalScheduler<K : Any>(
 
                 if (end != null) delayUntil(end) else awaitCancellation()
                 ended = true
-            } catch (e: CancellationException) {
-                throw e // propagace nutná pro korektní cancel jobu; finally níže doběhne
             } catch (e: Throwable) {
+                coroutineContext.ensureActive() // propustí zrušení intervalu; TimeoutCancellationException z onStart zaloguje
                 logger.error("Interval $id failed", e)
             } finally {
                 // NonCancellable: onEnd doběhne i při shutdownu. runCatching: chyba (i timeout)
@@ -219,7 +230,15 @@ class IntervalScheduler<K : Any>(
         }
 
         intervals[id] = interval
-        interval.job.invokeOnCompletion { intervals.remove(id, interval) }
+        jobs.getOrPut(id) { LinkedHashSet() } += interval.job
+        interval.job.invokeOnCompletion {
+            intervals.remove(id, interval)
+            synchronized(lock) {
+                val set = jobs[id] ?: return@synchronized
+                set.remove(interval.job)
+                if (set.isEmpty()) jobs.remove(id)
+            }
+        }
         interval.job.start()
     }
 
@@ -236,15 +255,18 @@ class IntervalScheduler<K : Any>(
      * nesmí předběhnout cancel event.
      */
     suspend fun cancelAndJoin(id: K): Boolean {
-        val job = removeAndCancel(id) ?: return false
-        job.join()
+        val pending = removeAndCancel(id) ?: return false
+        pending.joinAll()
         return true
     }
 
-    private fun removeAndCancel(id: K): Job? {
-        val interval = synchronized(lock) { intervals.remove(id) } ?: return null
+    private fun removeAndCancel(id: K): List<Job>? {
+        val (interval, pending) = synchronized(lock) {
+            val removed = intervals.remove(id) ?: return null
+            removed to jobs[id]?.toList().orEmpty()
+        }
         interval.job.cancel(CancellationException("Interval $id cancelled"))
-        return interval.job
+        return pending
     }
 
     /** `true` pokud je interval naplánován nebo běží. Pro replace/cancel nepoužívej (race) — volej rovnou [schedule]/[cancel]. */

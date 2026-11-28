@@ -187,4 +187,34 @@ class ProcessDslTest {
         }
         assertEquals("caller/value", output)
     }
+
+    @Test
+    fun `output a logTo po logToFile přepíšou výstup procesu skupiny`() {
+        val group = groups.create("dsl-output", scope)
+        val custom = File(logs, "custom.log")
+        try {
+            val discarded = GroupProcessBuilder(group).apply {
+                command("true")
+                logToFile()
+                output = ProcessOutput.Discard
+            }.build()
+            assertEquals(ProcessOutput.Discard, discarded.output)
+
+            val customLogged = GroupProcessBuilder(group).apply {
+                command("true")
+                logToFile()
+                logTo(custom)
+            }.build()
+            assertEquals(ProcessOutput.ToFile(custom), customLogged.output)
+
+            val groupLogged = GroupProcessBuilder(group).apply {
+                command("true")
+                logTo(custom)
+                logToFile("override")
+            }.build()
+            assertEquals(ProcessOutput.ToFile(File(logs, "override.log")), groupLogged.output)
+        } finally {
+            runBlocking { group.stop() }
+        }
+    }
 }

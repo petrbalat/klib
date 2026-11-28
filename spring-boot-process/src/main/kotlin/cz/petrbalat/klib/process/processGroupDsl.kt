@@ -15,6 +15,13 @@ class GroupProcessBuilder internal constructor(private val group: ProcessGroup) 
     private val restartingHooks = mutableListOf<(ProcessState.Restarting) -> Unit>()
     private val gaveUpHooks = mutableListOf<(GiveUp) -> Unit>()
 
+    override var output: ProcessOutput
+        get() = super.output
+        set(value) {
+            logToFile = false
+            super.output = value
+        }
+
     /** `<logs-directory>/<fileName ?: name>.log` ([ProcessGroup.logFile]); název se vyhodnotí až při spuštění */
     fun logToFile(fileName: String? = null, maxBytes: Long = ProcessOutput.ToFile.DEFAULT_MAX_BYTES) {
         logToFile = true

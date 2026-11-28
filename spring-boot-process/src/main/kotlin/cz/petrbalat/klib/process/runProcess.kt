@@ -58,6 +58,7 @@ suspend fun runProcess(
     /** PID namespace — potomci skončí s příkazem; setuid (`sudo`) se v user namespace ignoruje */
     isolated: Boolean = false,
 ): ProcessResult = withContext(Dispatchers.IO) {
+    require(command.isNotEmpty()) { "command must not be empty" }
     require(maxOutput > 0) { "maxOutput must be > 0" }
     val launched: Launched? = if (isolated) launch(command, environment, workingDirectory) else null
     val process: Process = launched?.process ?: ProcessBuilder(command)
@@ -77,9 +78,7 @@ suspend fun runProcess(
 
         val exited: Boolean = withTimeoutOrNull(timeout) { process.onExit().await() } != null
         if (!exited) kill()
-        withContext(NonCancellable) {
-            reading.joinWithin(OUTPUT_GRACE)
-        }
+        reading.joinWithin(OUTPUT_GRACE)
         // waitFor() bez limitu by u procesu v nepřerušitelném I/O visel navždy, i přes timeout
         val exitValue: Int? = if (process.isAlive) null else process.exitValue()
         ProcessResult(command, exitValue, output.text(), timedOut = !exited, outputTruncated = output.truncated)

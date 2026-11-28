@@ -65,7 +65,7 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
     /** null = pracovní adresář JVM */
     var workingDirectory: File? = null
 
-    var output: ProcessOutput = ProcessOutput.Discard
+    open var output: ProcessOutput = ProcessOutput.Discard
 
     /** SIGTERM → čekání → SIGKILL */
     var gracefulStop: Duration = gracefulStop

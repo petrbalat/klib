@@ -27,7 +27,14 @@ internal fun launch(
             configure()
         }
         .start()
-    return Launched(process, name).also { it.awaitStarted() }
+    return Launched(process, name).also { launched ->
+        try {
+            launched.awaitStarted()
+        } catch (e: Throwable) {
+            launched.terminate(Duration.ZERO)
+            throw e
+        }
+    }
 }
 
 private fun namespaceCommand(command: List<String>): List<String> {
@@ -99,6 +106,7 @@ internal class Launched(
         val startedAt = TimeSource.Monotonic.markNow()
         val init = awaitNamespaceInit(gracefulStop)
         if (init == null) {
+            if (!process.isAlive) return
             logger.warn("Could not find namespace init for {} (PID {}) — killing unshare wrapper", name, process.pid())
             killWrapper()
             return
@@ -111,7 +119,7 @@ internal class Launched(
             remaining.inWholeMilliseconds.coerceAtLeast(1),
             TimeUnit.MILLISECONDS,
         )
-        if (!stopped) {
+        if (!stopped && process.isAlive) {
             logger.warn("Namespace process {} ignored SIGTERM for {} — killing unshare wrapper", name, gracefulStop)
             killWrapper()
         }

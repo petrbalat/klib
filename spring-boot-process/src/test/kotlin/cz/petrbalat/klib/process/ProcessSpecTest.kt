@@ -12,6 +12,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.time.Duration.Companion.seconds
 
 class ProcessSpecTest {
 
@@ -66,5 +67,11 @@ class ProcessSpecTest {
     fun `runProcess v pracovním adresáři`() = runBlocking {
         val result = runProcess("pwd", "-P") { workingDirectory = dir }
         assertEquals(dir.canonicalPath, result.output.trim())
+    }
+
+    @Test
+    fun `záporné časy v RestartPolicy selžou hned při popisu`() {
+        assertFailsWith<IllegalArgumentException> { RestartPolicy(delay = (-1).seconds) }
+        assertFailsWith<IllegalArgumentException> { RestartPolicy(stableRun = (-1).seconds) }
     }
 }

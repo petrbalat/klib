@@ -2,6 +2,7 @@ package cz.petrbalat.klib.process.cycle
 
 import cz.petrbalat.klib.process.RequiresPidNamespace
 import cz.petrbalat.klib.process.RestartPolicy
+import cz.petrbalat.klib.process.fixture
 import cz.petrbalat.klib.process.processGroups
 import cz.petrbalat.klib.process.waitUntil
 import kotlinx.coroutines.*
@@ -471,6 +472,57 @@ class SegmentCyclePlayerTest {
         withTimeout(5.seconds) { stopped.await() }
         assertTrue(group.isStopped)
         waitUntil { segmentPlayer.nowPlaying.value == null }
+    }
+
+    @Test
+    fun `TimeoutCancellationException v provideru cyklus nezruší - další pokus po emptyRetry`() = runBlocking {
+        val calls = AtomicInteger(0)
+        val retried = CompletableDeferred<Unit>()
+        player.start("test-cycle", emptyRetry = 50.milliseconds) {
+            if (calls.incrementAndGet() == 1) {
+                withTimeout(20.milliseconds) { awaitCancellation() }
+            }
+            retried.complete(Unit)
+            emptyList()
+        }
+
+        withTimeout(2.seconds) { retried.await() }
+        assertTrue(calls.get() >= 2)
+    }
+
+    @Test
+    @RequiresPidNamespace
+    fun `TimeoutCancellationException v prepare cyklus nezruší a segment se přehraje`() = runBlocking {
+        val seg = segment(10_000) {
+            prepare { runBlocking { withTimeout(20.milliseconds) { awaitCancellation() } } }
+        }
+        player.start("test-cycle") { listOf(seg) }
+
+        waitUntil { seg.isAlive }
+        assertTrue(seg.isAlive, "segment se musí spustit i po TimeoutCancellationException v prepare")
+        player.stop()
+    }
+
+    @Test
+    @RequiresPidNamespace
+    fun `start během dobíhajícího stop selže`() = runBlocking {
+        val seg = segment(10_000) {
+            command("sh", fixture("ignore-term.sh"))
+            gracefulStop = 500.milliseconds
+        }
+        player.start("test-cycle") { listOf(seg) }
+        waitUntil { seg.isAlive }
+        delay(200.milliseconds) // trap musí být nastavený
+
+        val stopping = launch(Dispatchers.IO) { player.stop() }
+        delay(50.milliseconds) // stop čeká na gracefulStop (job je Cancelling)
+        assertFailsWith<IllegalStateException> { player.start("second") { listOf(segment(10_000)) } }
+
+        stopping.join()
+        val next = segment(10_000)
+        player.start("second") { listOf(next) }
+        waitUntil { next.isAlive }
+        player.stop()
     }
 
     // ============================================================

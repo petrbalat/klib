@@ -14,6 +14,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.measureTime
 
 class RunProcessTest {
 
@@ -219,6 +220,31 @@ class RunProcessTest {
         }
         assertEquals(3, result.exitValue)
         assertEquals("ahoj světe", result.output)
+    }
+
+    @Test
+    fun `prázdný příkaz selže hned`() = runBlocking {
+        assertFailsWith<IllegalArgumentException> { runProcess(emptyList()) }
+        Unit
+    }
+
+    @Test
+    fun `zrušení korutiny nečeká OUTPUT_GRACE na potomka držícího rouru`() = runBlocking {
+        val pidFile = File(dir, "pipe-holder.pid")
+        val job = async(Dispatchers.IO) {
+            runProcess("sh", "-c", "sleep 1000 & echo \$! > '${pidFile.path}'") {
+                timeout = 30.seconds
+            }
+        }
+        try {
+            waitUntil { pidFile.exists() && pidFile.readText().isNotBlank() }
+            delay(100.milliseconds) // sh už skončil, potomek drží rouru (runProcess čeká v joinWithin)
+            val took = measureTime { job.cancelAndJoin() }
+            assertTrue(took < 1.seconds, "zrušení nesmí čekat OUTPUT_GRACE: $took")
+        } finally {
+            job.cancelAndJoin()
+            killPids(pidFile)
+        }
     }
 
     /** živé `sleep <argument>` — unikátní délka odliší procesy testu */

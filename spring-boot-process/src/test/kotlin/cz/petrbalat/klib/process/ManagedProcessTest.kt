@@ -6,7 +6,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
@@ -364,6 +366,63 @@ class ManagedProcessTest {
         assertFailsWith<IllegalStateException> { process.start() }
         assertEquals(running, process.state.value)
         assertTrue(isPidAlive(running.pid))
+    }
+
+    @Test
+    fun `start během dobíhajícího stop selže dokud předchozí proces neskončí`() = runBlocking {
+        val process = startProcess {
+            command("sh", fixture("ignore-term.sh"))
+            noRestart()
+            gracefulStop = 500.milliseconds
+        }
+        Thread.sleep(200) // trap musí být nastavený
+
+        val stopping = launch(Dispatchers.IO) { process.stop() }
+        delay(50.milliseconds) // stop čeká na gracefulStop (job je Cancelling)
+        assertFailsWith<IllegalStateException> { process.start() }
+
+        stopping.join()
+        assertEquals(ProcessState.Stopped, process.state.value)
+        process.start()
+        assertIs<ProcessState.Running>(process.state.value)
+    }
+
+    @Test
+    fun `krátký proces spuštěný do zrušeného scope skončí jako Stopped bez GaveUp`() {
+        val cancelled = CoroutineScope(Job().apply { cancel() })
+        val gaveUp = AtomicInteger()
+        val process = startProcess(cancelled, onStateChange = { if (it is ProcessState.GaveUp) gaveUp.incrementAndGet() }) {
+            command("sh", "-c", "exit 1")
+            noRestart()
+        }
+
+        process.state.await { it == ProcessState.Stopped }
+        Thread.sleep(SETTLE_MS)
+        assertEquals(0, gaveUp.get(), "zrušený watchdog nesmí hlásit GaveUp")
+    }
+
+    @Test
+    fun `zrušení při selhávajícím relaunch a nulové prodlevě skončí jako Stopped bez GaveUp`() {
+        val work = File(dir, "work").apply { mkdirs() }
+        val ownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val gaveUp = AtomicInteger()
+        val process = startProcess(
+            ownScope,
+            onStateChange = {
+                when (it) {
+                    is ProcessState.Restarting -> if (it.exitCode == null) ownScope.cancel()
+                    is ProcessState.GaveUp -> gaveUp.incrementAndGet()
+                    else -> {}
+                }
+            },
+        ) {
+            command("sh", "-c", "rm -rf '${work.path}'; exit 1")
+            workingDirectory = work
+            restart { maxRestarts = 5; delay = Duration.ZERO; stableRun = Duration.INFINITE }
+        }
+
+        process.state.await { it == ProcessState.Stopped }
+        assertEquals(0, gaveUp.get())
     }
 
     companion object {

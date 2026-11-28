@@ -8,7 +8,6 @@ import cz.petrbalat.klib.process.ProcessGroup
 import cz.petrbalat.klib.process.ProcessSpec
 import cz.petrbalat.klib.process.ProcessState
 import cz.petrbalat.klib.process.RestartPolicy
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -21,6 +20,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -121,7 +121,7 @@ class SegmentCyclePlayer(
         emptyRetry: Duration = 30.seconds,
         segments: suspend () -> List<Segment>,
     ) {
-        check(cycleJob?.isActive != true) { "Cycle is already running — call stop() first" }
+        check(cycleJob?.isCompleted != false) { "Cycle is already running — call stop() first" }
         val context = Dispatchers.IO + CoroutineName(jobName) + (group?.let(::GroupWork) ?: EmptyCoroutineContext)
         // LAZY: skupina cyklus eviduje dřív, než začne — stop() skupiny ho tak nemine
         val job = scope.launch(context, CoroutineStart.LAZY) { play(emptyRetry, segments) }
@@ -135,9 +135,8 @@ class SegmentCyclePlayer(
             // chyba provideru (I/O na síťovém mountu) cyklus nezabije — jako prázdný výsledek
             val list: List<Segment> = try {
                 detached { segments() }
-            } catch (e: CancellationException) {
-                throw e
             } catch (e: Throwable) {
+                currentCoroutineContext().ensureActive()
                 logger.error("Loading segments failed", e)
                 emptyList()
             }
@@ -150,9 +149,8 @@ class SegmentCyclePlayer(
                 if (!currentCoroutineContext().isActive) break
                 try {
                     playSegment(segment)
-                } catch (e: CancellationException) {
-                    throw e
                 } catch (e: Throwable) {
+                    currentCoroutineContext().ensureActive()
                     // vadný segment (chybějící binárka) nesmí cyklus shodit ani roztočit naprázdno
                     logger.error("Playing segment failed", e)
                     delay(minSegment)
@@ -169,9 +167,8 @@ class SegmentCyclePlayer(
 
         try {
             detached { segment.prepare() }
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Throwable) {
+            currentCoroutineContext().ensureActive()
             logger.error("Segment prepare failed", e)
         }
 
@@ -206,9 +203,8 @@ class SegmentCyclePlayer(
     private suspend fun runSide(action: suspend () -> Unit) {
         try {
             action()
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Throwable) {
+            currentCoroutineContext().ensureActive()
             logger.error("Segment side action failed", e)
         }
     }

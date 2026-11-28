@@ -943,6 +943,122 @@ class IntervalSchedulerTest {
         assertTrue(1 !in scheduler.activeIds(), "Po natural endu musí zmizet z activeIds")
     }
 
+    @Test
+    fun `nový schedule po cancelu počká na doběhnutí onEnd zrušeného intervalu`() = runBlocking {
+        val events = ConcurrentLinkedQueue<String>()
+        val firstEnded = CompletableDeferred<Unit>()
+        scheduler.schedule(1, now, null) {
+            onStart { events.add("first-start") }
+            onEnd {
+                delay(MEDIUM_DELAY.milliseconds)
+                events.add("first-end")
+                firstEnded.complete(Unit)
+            }
+        }
+        delay(SETTLE_TIME.milliseconds)
+
+        scheduler.cancel(1)
+        scheduler.schedule(1, now, null) {
+            onStart { events.add("second-start") }
+        }
+        withTimeout(2_000.milliseconds) { firstEnded.await() }
+        delay(SETTLE_TIME.milliseconds)
+
+        assertContentEquals(listOf("first-start", "first-end", "second-start"), events.toList())
+    }
+
+    @Test
+    fun `nový schedule po přeskočeném plánu s koncem v minulosti počká na onEnd původního`() = runBlocking {
+        val events = ConcurrentLinkedQueue<String>()
+        val secondStarted = CompletableDeferred<Unit>()
+        scheduler.schedule(1, now, null) {
+            onStart { events.add("first-start") }
+            onEnd { reason ->
+                delay(MEDIUM_DELAY.milliseconds)
+                events.add("first-end:$reason")
+            }
+        }
+        delay(SETTLE_TIME.milliseconds)
+
+        scheduler.schedule(1, now.minusHours(2), now.minusHours(1)) { onStart {} }
+        scheduler.schedule(1, now, null) {
+            onStart {
+                events.add("second-start")
+                secondStarted.complete(Unit)
+            }
+        }
+        withTimeout(2_000.milliseconds) { secondStarted.await() }
+
+        assertContentEquals(listOf("first-start", "first-end:Cancelled", "second-start"), events.toList())
+    }
+
+    @Test
+    fun `cancelAndJoin po replace počká i na dobíhající onEnd původního intervalu`() = runBlocking {
+        val firstEnded = AtomicBoolean(false)
+        scheduler.schedule(1, now, null) {
+            onStart {}
+            onEnd {
+                delay(MEDIUM_DELAY.milliseconds)
+                firstEnded.set(true)
+            }
+        }
+        withTimeout(2_000.milliseconds) { while (1 !in scheduler.runningIds()) delay(5) }
+
+        scheduler.schedule(1, now, null) { onStart {} }
+        assertTrue(scheduler.cancelAndJoin(1))
+        assertTrue(firstEnded.get(), "cancelAndJoin po replace se vrátil dřív než onEnd původního intervalu")
+    }
+
+    @Test
+    fun `TimeoutCancellationException v onStart zavolá onEnd(StartFailed) a v awaitReady interval přeskočí`() = runBlocking {
+        val startReasons = ConcurrentLinkedQueue<EndReason>()
+        scheduler.schedule(1, now, null) {
+            onStart { withTimeout(20.milliseconds) { awaitCancellation() } }
+            onEnd { startReasons.add(it) }
+        }
+        val readyEvents = ConcurrentLinkedQueue<String>()
+        scheduler.schedule(2, now, null) {
+            awaitReady { withTimeout(20.milliseconds) { awaitCancellation() } }
+            onStart { readyEvents.add("start") }
+            onEnd { readyEvents.add("end:$it") }
+        }
+
+        delay(SETTLE_TIME.milliseconds)
+
+        assertContentEquals(listOf(EndReason.StartFailed), startReasons.toList())
+        assertTrue(readyEvents.isEmpty(), "selhaný awaitReady nesmí spustit onStart ani onEnd: $readyEvents")
+        assertTrue(scheduler.activeIds().isEmpty())
+    }
+
+    @Test
+    fun `dvojitý replace počká na doběhnutí onEnd prvního intervalu`() = runBlocking {
+        val events = ConcurrentLinkedQueue<String>()
+        val firstStarted = CompletableDeferred<Unit>()
+        val thirdStarted = CompletableDeferred<Unit>()
+        scheduler.schedule(1, now, null) {
+            onStart {
+                events.add("first-start")
+                firstStarted.complete(Unit)
+            }
+            onEnd {
+                delay(MEDIUM_DELAY.milliseconds)
+                events.add("first-end")
+            }
+        }
+        withTimeout(2_000.milliseconds) { firstStarted.await() }
+
+        scheduler.schedule(1, now, null) { onStart { events.add("second-start") } }
+        scheduler.schedule(1, now, null) {
+            onStart {
+                events.add("third-start")
+                thirdStarted.complete(Unit)
+            }
+        }
+        withTimeout(2_000.milliseconds) { thirdStarted.await() }
+
+        assertContentEquals(listOf("first-start", "first-end", "third-start"), events.toList())
+    }
+
     companion object {
         /** Krátký delay pro rychlé akce a dispatch latency (~50 ms). */
         private const val SHORT_DELAY = 50L

@@ -47,6 +47,8 @@ data class RestartPolicy(
 ) {
     init {
         require(maxRestarts >= 0) { "maxRestarts must be >= 0" }
+        require(!delay.isNegative()) { "delay must not be negative" }
+        require(!stableRun.isNegative()) { "stableRun must not be negative" }
     }
 
     companion object {

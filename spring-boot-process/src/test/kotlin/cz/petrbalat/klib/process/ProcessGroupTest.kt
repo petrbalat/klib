@@ -7,6 +7,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -404,6 +405,25 @@ class ProcessGroupTest {
         } finally {
             runBlocking { group.stop() }
         }
+    }
+
+    @Test
+    @RequiresPidNamespace
+    fun `start stejného názvu během dobíhajícího stop předchozího procesu selže`() = runBlocking {
+        val group = group()
+        val first = group.start("player") {
+            command("sh", fixture("ignore-term.sh"))
+            noRestart()
+            gracefulStop = 500.milliseconds
+        }
+        delay(200.milliseconds) // trap musí být nastavený
+
+        val stopping = launch(Dispatchers.IO) { first.stop() }
+        delay(50.milliseconds) // stop čeká na gracefulStop
+        assertFailsWith<IllegalStateException> { group.start("player") { command("sleep", "10") } }
+
+        stopping.join()
+        group.stop()
     }
 
     private companion object {
