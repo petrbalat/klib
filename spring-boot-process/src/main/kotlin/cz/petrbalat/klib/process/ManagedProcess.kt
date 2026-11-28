@@ -75,7 +75,7 @@ class ManagedProcess(
     private var current: Run? = null
 
     /** proces aktuálního spuštění; null = před startem, po zastavení nebo po selhaném restartu */
-    val process: Process? get() = current?.process
+    val process: Process? get() = current?.launched?.process
 
     val isAlive: Boolean get() = process?.isAlive == true
 
@@ -112,12 +112,10 @@ class ManagedProcess(
      * spuštění tak po novém [start] (např. z [onStateChange] při GaveUp) nezastaví nový proces ani nepřepíše jeho stav.
      */
     private inner class Run {
+        /** poslední spuštění pro čtení procesu i zastavení namespace */
         @Volatile
-        var process: Process? = null
-
-        /** poslední spuštění pro zastavení procesu a namespace */
-        @Volatile
-        private var launched: Launched? = null
+        var launched: Launched? = null
+            private set
 
         /** nastavený dřív než stav GaveUp — [stop] volaný z [onStateChange] tak nečeká sám na sebe */
         @Volatile
@@ -180,8 +178,9 @@ class ManagedProcess(
                 }
             } finally {
                 // po GaveUp běh příkazu skončil; init namespace při tom uklidí jeho potomky.
-                if (!gaveUp) withContext(NonCancellable) { launched?.terminate(spec.gracefulStop) }
-                process = null
+                val active = launched
+                if (!gaveUp && active != null) withContext(NonCancellable) { active.terminate(spec.gracefulStop) }
+                launched = null
                 if (!gaveUp) setState(ProcessState.Stopped)
             }
         }
@@ -215,27 +214,18 @@ class ManagedProcess(
             logger.info("Starting process {}: {}", spec.name, spec.command.joinToString(" "))
 
             // OS redirect (ne pumpa v JVM) — výstup nejde přes rouru, takže ji nemá kdo zaplnit
-            val redirect: ProcessBuilder.Redirect = when (val output = spec.output) {
-                ProcessOutput.Discard -> ProcessBuilder.Redirect.DISCARD
-                is ProcessOutput.ToFile -> {
-                    output.file.parentFile?.mkdirs()
-                    rotateLog(output.file, output.maxBytes)
-                    ProcessBuilder.Redirect.appendTo(output.file)
-                }
-            }
-
-            val launched = launch(spec.command, spec.environment, spec.workingDirectory, spec.name) {
+            val redirect = spec.output.prepareRedirect()
+            val started = launch(spec.command, spec.environment, spec.workingDirectory, spec.name) {
                 redirectOutput(redirect)
             }
-            this.launched = launched
-            process = launched.process
-            runCatching { launched.process.outputStream.close() }
+            launched = started
+            runCatching { started.process.outputStream.close() }
                 .onFailure { logger.warn("Could not close stdin of process ${spec.name}", it) }
             if (restarts == 0 || job?.isCancelled != true) {
-                setState(ProcessState.Running(launched.process.pid(), restarts))
+                setState(ProcessState.Running(started.process.pid(), restarts))
             }
-            logger.info("Process {} started, PID {}", spec.name, launched.process.pid())
-            return launched.process
+            logger.info("Process {} started, PID {}", spec.name, started.process.pid())
+            return started.process
         }
 
         /** Stav hlásí jen aktuální spuštění — stav předchozího watchdogu po novém [start] se zahodí. */
