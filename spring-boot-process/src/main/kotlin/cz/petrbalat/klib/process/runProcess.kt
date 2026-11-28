@@ -61,11 +61,7 @@ suspend fun runProcess(
     require(command.isNotEmpty()) { "command must not be empty" }
     require(maxOutput > 0) { "maxOutput must be > 0" }
     val launched: Launched? = if (isolated) launch(command, environment, workingDirectory) else null
-    val process: Process = launched?.process ?: ProcessBuilder(command)
-        .redirectErrorStream(true)
-        .directory(workingDirectory)
-        .apply { environment().putAll(environment) }
-        .start()
+    val process: Process = launched?.process ?: startOsProcess(command, environment, workingDirectory)
     // SIGKILL wrapperu → --kill-child zruší celý namespace
     val kill: () -> Unit = { if (launched != null) launched.terminate(Duration.ZERO) else process.killDirectly() }
 

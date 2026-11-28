@@ -20,3 +20,13 @@ fun rotateLog(logFile: File, maxBytes: Long) {
     if (logFile.length() <= maxBytes) return
     runCatching { logFile.renameTo(File(logFile.path + ".1").also { it.delete() }) }
 }
+
+/** Připraví cíl přesměrování výstupu procesu včetně rotace logu před startem. */
+internal fun ProcessOutput.prepareRedirect(): ProcessBuilder.Redirect = when (this) {
+    ProcessOutput.Discard -> ProcessBuilder.Redirect.DISCARD
+    is ProcessOutput.ToFile -> {
+        file.parentFile?.mkdirs()
+        rotateLog(file, maxBytes)
+        ProcessBuilder.Redirect.appendTo(file)
+    }
+}

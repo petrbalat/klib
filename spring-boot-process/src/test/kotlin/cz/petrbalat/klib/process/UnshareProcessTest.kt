@@ -14,8 +14,7 @@ import kotlin.time.Duration.Companion.seconds
 
 @RequiresDockerTestImage
 class UnshareProcessTest {
-    private val prototype = UnshareProcessPrototype()
-    private val started = mutableListOf<UnshareProcessHandle>()
+    private val started = mutableListOf<Launched>()
     private val ownerProcesses = mutableListOf<Process>()
     private val orphanedWrapperPids = mutableSetOf<Long>()
 
@@ -24,7 +23,7 @@ class UnshareProcessTest {
 
     @AfterEach
     fun tearDown() {
-        started.asReversed().forEach { runCatching { it.killWrapper() } }
+        started.asReversed().forEach { runCatching { it.terminate(Duration.ZERO) } }
         ownerProcesses.forEach { owner ->
             if (owner.isAlive) {
                 owner.toHandle().descendants().forEach { it.destroyForcibly() }
@@ -59,7 +58,7 @@ class UnshareProcessTest {
             restart = RestartPolicy.NEVER,
         )
         val process = start(spec)
-        val innerInit = process.awaitInnerInit()
+        val innerInit = checkNotNull(process.namespaceInit()) { "unshare did not start its inner tini" }
         waitUntil { output.isFile && output.readText().contains("env=explicit-value") }
 
         val namespacePids = File("/proc/${innerInit.pid()}/status").readLines()
@@ -84,23 +83,25 @@ class UnshareProcessTest {
             setOf("pi", "nogroup"), groups,
             "map-current-user mapuje jen primární GID; skupiny zařízení $deviceGroups bez newgidmap zaniknou",
         )
-        process.stop()
+        process.terminate(spec.gracefulStop)
     }
 
     @Test
     fun `SIGTERM jde přímo do vnitřního tini a nulová lhůta zabije namespace bez SIGTERM`() {
         val positiveTerm = File(dir, "positive.term")
         val positiveReady = File(dir, "positive.ready")
-        val positive = start(signalHandlerSpec("unshare-positive-stop", positiveTerm, positiveReady, 2.seconds))
+        val positiveSpec = signalHandlerSpec("unshare-positive-stop", positiveTerm, positiveReady, 2.seconds)
+        val positive = start(positiveSpec)
         waitUntil { positiveReady.exists() }
-        positive.stop()
+        positive.terminate(positiveSpec.gracefulStop)
         assertTrue(positiveTerm.exists(), "přímý SIGTERM vnitřnímu tini musí spustit handler potomka")
 
         val zeroTerm = File(dir, "zero.term")
         val zeroReady = File(dir, "zero.ready")
-        val zero = start(signalHandlerSpec("unshare-zero-stop", zeroTerm, zeroReady, Duration.ZERO))
+        val zeroSpec = signalHandlerSpec("unshare-zero-stop", zeroTerm, zeroReady, Duration.ZERO)
+        val zero = start(zeroSpec)
         waitUntil { zeroReady.exists() }
-        zero.stop()
+        zero.terminate(zeroSpec.gracefulStop)
         assertFalse(zeroTerm.exists(), "Duration.ZERO nesmí doručit SIGTERM")
     }
 
@@ -113,14 +114,14 @@ class UnshareProcessTest {
             restart = RestartPolicy.NEVER,
         ))
         waitUntil { ready.exists() }
-        val child = process.awaitDescendant("sleep", "1000")
+        val child = awaitDescendant(process, "sleep", "1000")
 
-        process.wrapper.destroy()
+        process.process.destroy()
         Thread.sleep(150)
-        assertTrue(process.isAlive, "util-linux unshare čekající na dítě ignoruje SIGTERM")
+        assertTrue(process.process.isAlive, "util-linux unshare čekající na dítě ignoruje SIGTERM")
         assertTrue(child.isAlive, "SIGTERM wrapperu se nesmí předat vnitřnímu procesu")
 
-        process.killWrapper()
+        process.terminate(Duration.ZERO)
         waitUntil { !child.isAlive }
     }
 
@@ -141,38 +142,41 @@ class UnshareProcessTest {
                 restart = RestartPolicy.NEVER,
             ))
             waitUntil { ready.exists() }
-            val detached = process.awaitDescendant("sleep", "1000")
-            process.awaitExit()
-            assertEquals(exitCode, process.wrapper.exitValue())
+            val detached = awaitDescendant(process, "sleep", "1000")
+            assertTrue(process.process.waitFor(5, TimeUnit.SECONDS))
+            assertEquals(exitCode, process.process.exitValue())
             waitUntil { !detached.isAlive }
         }
     }
 
     @Test
     fun `ukončení namespace neovlivní sousední namespace`() {
-        val first = start(sleeperSpec("unshare-isolated-first"))
-        val second = start(sleeperSpec("unshare-isolated-second"))
-        val firstSleep = first.awaitDescendant("sleep", "1000")
-        val secondSleep = second.awaitDescendant("sleep", "1000")
+        val firstSpec = sleeperSpec("unshare-isolated-first")
+        val secondSpec = sleeperSpec("unshare-isolated-second")
+        val first = start(firstSpec)
+        val second = start(secondSpec)
+        val firstSleep = awaitDescendant(first, "sleep", "1000")
+        val secondSleep = awaitDescendant(second, "sleep", "1000")
 
-        first.stop()
+        first.terminate(firstSpec.gracefulStop)
         waitUntil { !firstSleep.isAlive }
         assertTrue(secondSleep.isAlive, "zastavení jednoho PID namespace nesmí ukončit sousední")
-        second.stop()
+        second.terminate(secondSpec.gracefulStop)
     }
 
     @Test
     fun `vnitřní tini reapuje osiřelé zombie`() {
         val script = "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do (sleep 0.05) & done; exec sleep 1000"
-        val process = start(ProcessSpec(
+        val spec = ProcessSpec(
             name = "unshare-reaping",
             command = listOf("sh", "-c", script),
             restart = RestartPolicy.NEVER,
-        ))
-        val initPid = process.awaitInnerInit().pid()
+        )
+        val process = start(spec)
+        val initPid = checkNotNull(process.namespaceInit()).pid()
         Thread.sleep(300)
         assertTrue(zombieChildren(initPid).isEmpty(), "tini PID 1 musí sklízet zombie z osiřelých potomků")
-        process.stop()
+        process.terminate(spec.gracefulStop)
     }
 
     @Test
@@ -195,7 +199,27 @@ class UnshareProcessTest {
         waitUntil { !isPidAlive(wrapperPid) && !isPidAlive(childPid) }
     }
 
-    private fun start(spec: ProcessSpec): UnshareProcessHandle = prototype.start(spec).also { started += it }
+    private fun start(spec: ProcessSpec): Launched = launch(
+        spec.command, spec.environment, spec.workingDirectory, spec.name,
+    ) {
+        redirectOutput(spec.output.prepareRedirect())
+    }.also {
+        it.process.outputStream.close()
+        started += it
+    }
+
+    private fun awaitDescendant(launched: Launched, command: String, argument: String? = null): ProcessHandle {
+        var result: ProcessHandle? = null
+        waitUntil(5.seconds) {
+            result = launched.process.toHandle().descendants().toList().firstOrNull {
+                it.isAlive &&
+                    it.info().command().orElse("").substringAfterLast('/') == command &&
+                    (argument == null || argument in it.info().arguments().orElse(emptyArray()))
+            }
+            result != null
+        }
+        return checkNotNull(result) { "unshare process has no live $command descendant" }
+    }
 
     private fun signalHandlerSpec(name: String, term: File, ready: File, gracefulStop: Duration) = ProcessSpec(
         name = name,
@@ -240,5 +264,22 @@ class UnshareProcessTest {
             "SYS_MAC_ADDRESS" to "02:00:00:00:00:01",
             "SYS_IMAGE_VERSION" to "unshare-test",
         )
+    }
+}
+
+/** Pomocná JVM pro ověření, že `--kill-child` váže potomka na `unshare`, nikoli na spouštějící JVM. */
+object UnshareJvmOwner {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val launched = launch(listOf("sh", "-c", "exec sleep 1000"), emptyMap(), null)
+        var child: ProcessHandle? = null
+        waitUntil(10.seconds) {
+            child = launched.process.toHandle().descendants().toList().firstOrNull {
+                it.isAlive && it.info().command().orElse("").endsWith("/sleep")
+            }
+            child != null
+        }
+        File(args.single()).writeText("${launched.process.pid()}\n${checkNotNull(child).pid()}\n")
+        while (true) Thread.sleep(1_000)
     }
 }

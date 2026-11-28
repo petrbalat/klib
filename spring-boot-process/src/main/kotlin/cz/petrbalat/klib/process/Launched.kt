@@ -8,6 +8,23 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 /**
+ * Spustí OS proces se spojeným stdout+stderr, zadaným pracovním adresářem a proměnnými prostředí.
+ */
+internal fun startOsProcess(
+    command: List<String>,
+    environment: Map<String, String> = emptyMap(),
+    workingDirectory: File? = null,
+    configure: ProcessBuilder.() -> Unit = {},
+): Process = ProcessBuilder(command)
+    .redirectErrorStream(true)
+    .directory(workingDirectory)
+    .apply {
+        environment().putAll(environment)
+        configure()
+    }
+    .start()
+
+/**
  * Jediné místo, kde vzniká spravovaný proces: příkaz v odděleném PID namespace, pracovní adresář a env volajícího.
  * stdout+stderr jsou spojené; [configure] doplní přesměrování výstupu.
  */
@@ -19,14 +36,7 @@ internal fun launch(
     name: String = defaultName(command),
     configure: ProcessBuilder.() -> Unit = {},
 ): Launched {
-    val process = ProcessBuilder(namespaceCommand(command))
-        .redirectErrorStream(true)
-        .directory(workingDirectory)
-        .apply {
-            environment().putAll(environment)
-            configure()
-        }
-        .start()
+    val process = startOsProcess(namespaceCommand(command), environment, workingDirectory, configure)
     return Launched(process, name).also { launched ->
         try {
             launched.awaitStarted()
@@ -55,7 +65,7 @@ private fun namespaceCommand(command: List<String>): List<String> {
  * kódem 1 a chyba je jen v logu procesu. Při selhání [IllegalStateException] s výstupem `unshare`.
  */
 fun checkPidNamespaceSupport(timeout: Duration = 5.seconds) {
-    val process = ProcessBuilder(namespaceCommand(listOf("true"))).redirectErrorStream(true).start()
+    val process = startOsProcess(namespaceCommand(listOf("true")))
     process.outputStream.close()
     val exited = process.waitFor(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
     if (!exited) process.destroyForcibly()
@@ -93,18 +103,13 @@ internal class Launched(
 
     /** SIGTERM vnitřnímu tini → [gracefulStop] → SIGKILL wrapperu; [Duration.ZERO] = rovnou SIGKILL */
     fun terminate(gracefulStop: Duration) {
-        stopPidNamespace(gracefulStop)
-    }
-
-    private fun stopPidNamespace(gracefulStop: Duration) {
         if (!process.isAlive) return
         if (!gracefulStop.isPositive()) {
             killWrapper()
             return
         }
 
-        val startedAt = TimeSource.Monotonic.markNow()
-        val init = awaitNamespaceInit(gracefulStop)
+        val init = namespaceInit()
         if (init == null) {
             if (!process.isAlive) return
             logger.warn("Could not find namespace init for {} (PID {}) — killing unshare wrapper", name, process.pid())
@@ -114,31 +119,14 @@ internal class Launched(
 
         logger.info("Stopping process {} through namespace init PID {}", name, init.pid())
         init.destroy()
-        val remaining = gracefulStop - startedAt.elapsedNow()
-        val stopped = remaining.isPositive() && process.waitFor(
-            remaining.inWholeMilliseconds.coerceAtLeast(1),
-            TimeUnit.MILLISECONDS,
-        )
+        val stopped = process.waitFor(gracefulStop.inWholeMilliseconds.coerceAtLeast(1), TimeUnit.MILLISECONDS)
         if (!stopped && process.isAlive) {
             logger.warn("Namespace process {} ignored SIGTERM for {} — killing unshare wrapper", name, gracefulStop)
             killWrapper()
         }
     }
 
-    private fun awaitNamespaceInit(timeout: Duration): ProcessHandle? {
-        val startedAt = TimeSource.Monotonic.markNow()
-        while (process.isAlive) {
-            val init = namespaceInit()
-            if (init != null) return init
-
-            val remaining = timeout - startedAt.elapsedNow()
-            if (!remaining.isPositive()) return null
-            Thread.sleep(minOf(10L, remaining.inWholeMilliseconds.coerceAtLeast(1)))
-        }
-        return null
-    }
-
-    private fun namespaceInit(): ProcessHandle? = process.toHandle().children().toList().firstOrNull {
+    internal fun namespaceInit(): ProcessHandle? = process.toHandle().children().toList().firstOrNull {
         it.isAlive && it.info().command().orElse("").substringAfterLast('/') == "tini"
     }
 
