@@ -87,7 +87,8 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
 
     private var command: List<String>? = null
     private val environment = LinkedHashMap<String, String>()
-    private var beforeStartHook: (() -> Unit)? = null
+    private val beforeStartHooks = mutableListOf<() -> Unit>()
+    private val afterRunHooks = mutableListOf<() -> Unit>()
 
     fun command(executable: String, vararg args: String, block: CommandBuilder.() -> Unit = {}) {
         command = CommandBuilder(executable, args).apply(block).build()
@@ -105,9 +106,25 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
         environment += values
     }
 
-    /** Úklid nebo příprava před každým spuštěním procesu (i před každým restartem). */
+    /** Úklid nebo příprava před každým spuštěním procesu (i před každým restartem); více volání se řetězí v pořadí registrace. */
     fun beforeStart(block: () -> Unit) {
-        beforeStartHook = block
+        beforeStartHooks += block
+    }
+
+    /**
+     * Přidělí procesu unikátní Unix domain socket v [dir], smaže ho před každým (re)startem
+     * a po skončení každého běhu kontroly zdraví a předá ho do [block].
+     */
+    fun withUnixSocket(
+        prefix: String = "klib-ipc",
+        dir: File = File(System.getProperty("java.io.tmpdir")),
+        block: CommonProcessBuilder.(socket: File) -> Unit,
+    ): File {
+        val socket = newUnixSocketFile(prefix, dir)
+        beforeStart { socket.delete() }
+        afterRunHooks += { runCatching { socket.delete() } }
+        block(socket)
+        return socket
     }
 
     fun healthCheck(
@@ -147,8 +164,25 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
         val command = checkNotNull(command) { "command is not set" }
         val resolvedName = name ?: defaultName(command)
         val resolvedOutput = outputResolver(resolvedName)
-        if (health?.probe === OutputActivityProbe) {
+        if (health?.probe?.containsOutputActivity() == true) {
             check(resolvedOutput is ProcessOutput.ToFile) { "outputActivity() requires logTo() or logToFile()" }
+        }
+        val resolvedHealth = health?.let { current ->
+            if (afterRunHooks.isEmpty()) current
+            else {
+                val cleanups = afterRunHooks.toList()
+                HealthCheck(
+                    probe = current.probe.onClose { cleanups.forEach { it() } },
+                    every = current.every,
+                    timeout = current.timeout,
+                    failures = current.failures,
+                    startup = current.startup,
+                    startupEvery = current.startupEvery,
+                )
+            }
+        }
+        val resolvedBeforeStart = beforeStartHooks.takeIf { it.isNotEmpty() }?.toList()?.let { hooks ->
+            { hooks.forEach { it() } }
         }
         return ProcessSpec(
             command = command,
@@ -158,8 +192,8 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
             output = resolvedOutput,
             restart = restart,
             gracefulStop = gracefulStop,
-            health = health,
-            beforeStart = beforeStartHook,
+            health = resolvedHealth,
+            beforeStart = resolvedBeforeStart,
         )
     }
 }

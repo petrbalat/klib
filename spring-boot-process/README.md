@@ -15,17 +15,18 @@ autokonfigurace (`cz.petrbalat.klib.process.autoconfigure`) jsou `internal` — 
   bez Springu `processGroups { }`. Spring property `owner` identifikuje jen události a metriky.
 - **`ProcessGroup`** — procesy jedné jednotky práce (`group.start(name) { }`). Název procesu je ve skupině klíčem.
   Každý spravovaný proces má watchdog s restarty podle politiky (nulování po stabilním běhu — s health checkem jen
-  z doby ve stavu `Healthy`), `beforeStart { }` (před každým startem i restartem), volitelnou kontrolu zdraví (`healthCheck`),
+  z doby ve stavu `Healthy`), řetězitelný `beforeStart { }` (před každým startem i restartem), `withUnixSocket` (přidělení
+  a úklid IPC socketu před startem i po konci běhu sondy), volitelnou kontrolu zdraví (`healthCheck`),
   a vlastní PID namespace, který se při `stop()` ukončí (SIGTERM → `gracefulStop` → SIGKILL; `Duration.ZERO` = rovnou SIGKILL),
-  rotaci logu, `state: StateFlow<ProcessState>` a `health: StateFlow<ProcessHealth>`. Nepoužívaný stdin se při startu uzavře,
+  rotaci logu, `state: StateFlow<ProcessState>`, `health: StateFlow<ProcessHealth>`, `isReady` a `onEachReady { }`. Nepoužívaný stdin se při startu uzavře,
   proces dostane EOF. `group.stop()` zastaví navázané cykly a vlastní PID namespaces; lze ho volat i z callbacků
   `onRestarting` a `onGaveUp`.
 - **Kontrola zdraví (`healthCheck`)** — volitelná sonda připojená k běhu procesu (`HealthProbe` → stavová `RunProbe : AutoCloseable`
-  uklízená v `finally`). Watchdog ji pravidelně volá na virtuálních vláknech mimo své vlákno (`startupEvery` během rozběhu
+  uklízená v `finally`, s `HealthProbe.onClose`). Watchdog ji pravidelně volá na virtuálních vláknech mimo své vlákno (`startupEvery` během rozběhu
   do `startup`, pak `every`, s limitem `timeout`). `ProbeResult.Fatal` ukončí běh ihned; jinak po `failures` neúspěších
   watchdog proces zabije a restartuje přes stejnou politiku jako pád (`ExitCause.Unhealthy`). První úspěch přepne
-  `health` na `ProcessHealth.Healthy` (signál připravenosti). Vestavěné sondy: `responds`, `progresses`, `fileActivity`
-  a `outputActivity()`.
+  `health` na `ProcessHealth.Healthy` (signál připravenosti). Vestavěné sondy: `responds`, `progresses`, `fileActivity`,
+  `outputActivity()` a pomocné `queryUnixSocket` / `newUnixSocketFile` pro Unix domain sockety.
 - **`runProcess`** — jednorázový příkaz (suspend), souběžné čtení výstupu se stropem, timeout s jistým návratem,
   stdin, `checkSuccess()`. Výchozí je přímé spuštění (timeout a zrušení ukončí jen přímý proces, funguje `sudo`);
   `isolated = true` ho spustí v PID namespace — s příkazem skončí i jeho potomci. Pro navázání na životní cyklus

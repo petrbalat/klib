@@ -20,12 +20,10 @@ fun responds(check: suspend (ProcessRun) -> Boolean): HealthProbe = HealthProbe 
  * První nenulový vzorek je úspěch; `null` je neúspěch bez přepsání posledního vzorku.
  */
 fun progresses(sample: suspend (ProcessRun) -> Any?): HealthProbe = HealthProbe { run ->
-    var hasLast = false
     var last: Any? = null
     RunProbe {
         val current = sample(run) ?: return@RunProbe ProbeResult.Unhealthy("sample is null")
-        if (!hasLast || current != last) {
-            hasLast = true
+        if (current != last) {
             last = current
             ProbeResult.Healthy
         } else {
@@ -33,6 +31,31 @@ fun progresses(sample: suspend (ProcessRun) -> Any?): HealthProbe = HealthProbe 
         }
     }
 }
+
+/** Doplní úklid volaný při konci každého běhu procesu ([RunProbe.close]). */
+fun HealthProbe.onClose(action: () -> Unit): HealthProbe = CleanupHealthProbe(this, action)
+
+internal class CleanupHealthProbe(
+    val delegate: HealthProbe,
+    private val cleanup: () -> Unit,
+) : HealthProbe {
+    override fun attach(run: ProcessRun): RunProbe {
+        val inner = delegate.attach(run)
+        return object : RunProbe {
+            override suspend fun check(): ProbeResult = inner.check()
+            override fun close() {
+                try {
+                    inner.close()
+                } finally {
+                    cleanup()
+                }
+            }
+        }
+    }
+}
+
+internal fun HealthProbe.containsOutputActivity(): Boolean =
+    this === OutputActivityProbe || (this is CleanupHealthProbe && delegate.containsOutputActivity())
 
 /**
  * Soubor se od minulé sondy změnil (délka nebo čas změny). Zkrácení při rotaci je také změna,

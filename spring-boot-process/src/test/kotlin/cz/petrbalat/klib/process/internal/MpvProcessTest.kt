@@ -7,6 +7,7 @@ import cz.petrbalat.klib.process.ProcessState
 import cz.petrbalat.klib.process.RequiresDockerTestImage
 import cz.petrbalat.klib.process.await
 import cz.petrbalat.klib.process.progresses
+import cz.petrbalat.klib.process.queryUnixSocket
 import cz.petrbalat.klib.process.waitUntil
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,12 +18,6 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
-import java.net.StandardProtocolFamily
-import java.net.UnixDomainSocketAddress
-import java.nio.ByteBuffer
-import java.nio.channels.SelectionKey
-import java.nio.channels.Selector
-import java.nio.channels.SocketChannel
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
@@ -164,57 +159,11 @@ class MpvProcessTest {
         return Regex(""""data"\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)""").find(line)?.groupValues?.get(1)?.toDoubleOrNull()
     }
 
-    private fun mpvIpcCommand(socket: File, commandJson: String, timeout: Duration): String? {
-        if (!socket.exists()) return null
-        val deadlineNanos = System.nanoTime() + timeout.inWholeNanoseconds
-        fun remainingMs(): Long = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
-
-        Selector.open().use { selector ->
-            SocketChannel.open(StandardProtocolFamily.UNIX).use { channel ->
-                channel.configureBlocking(false)
-                if (!channel.connect(UnixDomainSocketAddress.of(socket.toPath()))) {
-                    channel.register(selector, SelectionKey.OP_CONNECT)
-                    while (!channel.finishConnect()) {
-                        val rem = remainingMs()
-                        if (rem <= 0 || selector.select(rem) == 0) return null
-                    }
-                }
-
-                val outBuf = ByteBuffer.wrap((commandJson.trimEnd('\n') + "\n").toByteArray(Charsets.UTF_8))
-                while (outBuf.hasRemaining()) {
-                    channel.write(outBuf)
-                    if (outBuf.hasRemaining()) {
-                        val rem = remainingMs()
-                        if (rem <= 0) return null
-                        channel.register(selector, SelectionKey.OP_WRITE)
-                        if (selector.select(rem) == 0) return null
-                    }
-                }
-
-                channel.register(selector, SelectionKey.OP_READ)
-                val sb = StringBuilder()
-                val readBuf = ByteBuffer.allocate(1024)
-                while (true) {
-                    val n = channel.read(readBuf)
-                    if (n > 0) {
-                        readBuf.flip()
-                        sb.append(Charsets.UTF_8.decode(readBuf))
-                        readBuf.clear()
-                        val lines = sb.toString().split('\n')
-                        for (line in lines.dropLast(1)) {
-                            if ("\"error\"" in line) return line
-                        }
-                        val tail = lines.last()
-                        sb.setLength(0)
-                        sb.append(tail)
-                    } else if (n < 0) {
-                        return null
-                    } else {
-                        val rem = remainingMs()
-                        if (rem <= 0 || selector.select(rem) == 0) return null
-                    }
-                }
+    private fun mpvIpcCommand(socket: File, commandJson: String, timeout: Duration): String? = runCatching {
+        runBlocking {
+            queryUnixSocket(socket, commandJson, timeout) { line ->
+                line.takeIf { "\"error\"" in it }
             }
         }
-    }
+    }.getOrNull()
 }

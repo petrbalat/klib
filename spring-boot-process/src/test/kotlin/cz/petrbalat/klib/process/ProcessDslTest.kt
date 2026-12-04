@@ -314,4 +314,34 @@ class ProcessDslTest {
             }
         }
     }
+
+    @Test
+    fun `více beforeStart se zřetězí v pořadí registrace a withUnixSocket maže socket před startem i po probe close`() {
+        val order = mutableListOf<String>()
+        lateinit var sock: File
+        val spec = processSpec {
+            beforeStart { order += "first" }
+            sock = withUnixSocket(prefix = "dsl-test", dir = logs) { file ->
+                command("echo", file.path)
+                healthCheck(outputActivity())
+            }
+            beforeStart { order += "second" }
+            logTo(File(logs, "socket-app.log"))
+        }
+
+        assertTrue(sock.parentFile == logs)
+        assertTrue(sock.name.startsWith("dsl-test-"))
+        assertTrue(sock.name.endsWith(".sock"))
+        assertTrue(spec.health?.probe?.containsOutputActivity() == true)
+
+        sock.writeText("stale")
+        spec.beforeStart?.invoke()
+        assertFalse(sock.exists())
+        assertEquals(listOf("first", "second"), order)
+
+        val runProbe = spec.health.probe.attach(ProcessRun("dsl-test", File(logs, "socket-app.log"), ProcessHandle.current(), 0))
+        sock.writeText("leftover")
+        runProbe.close()
+        assertFalse(sock.exists())
+    }
 }

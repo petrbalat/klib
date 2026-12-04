@@ -47,10 +47,10 @@ video (mpv), Chromium i LibreOffice se v namespace přehrávají.
 Tři vrstvy; Spring zná jen `autoconfigure`:
 
 - **Jádro (`cz.petrbalat.klib.process`, bez Springu)** — `ProcessSpec` (neměnný popis procesu včetně `health` a `beforeStart`),
-  `ManagedProcess` (watchdog, `state` + `health`), `RestartBudget`, `HealthCheck` / `HealthProbes` / `HealthTracker`,
-  `ProcessGroup`, `ProcessGroups` (továrna + registr, `ProcessGroupsListener`),
+  `ManagedProcess` (watchdog, `state` + `health`, `isReady`, `onEachReady`), `RestartBudget`, `HealthCheck` / `HealthProbes` (`HealthProbe.onClose`) / `HealthTracker`,
+  `UnixSockets` (`newUnixSocketFile`, `queryUnixSocket`), `ProcessGroup`, `ProcessGroups` (továrna + registr, `ProcessGroupsListener`),
   top-level `runProcess`, `ProcessOutput` + `rotateLog`; všechny spravované procesy běží v PID namespace.
-  DSL: `ProcessDsl.kt` (`command`, `sudo`, `processSpec`, buildery s `beforeStart` a `healthCheck`) a
+  DSL: `ProcessDsl.kt` (`command`, `sudo`, `processSpec`, buildery s řetězeným `beforeStart`, `withUnixSocket` a `healthCheck`) a
   `processGroupDsl.kt` (`group.start(name) { }`, `withGroup`, `processGroups { }`).
 - **`autoconfigure`** (jen s `klib.process.owner`) — `ProcessProperties` (`klib.process.*`), bean `ProcessGroups`
   s `ProcessEventPublisher` (listener → `ProcessRestartedEvent` / `ProcessGaveUpEvent`), `MicrometerProcessMetrics`.

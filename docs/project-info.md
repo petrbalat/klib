@@ -2,7 +2,7 @@
 
 ## Základní informace
 - **Název**: klib
-- **Verze**: 2.1.5 (zdroj pravdy: kořenový `build.gradle.kts`)
+- **Verze**: 2.1.6 (zdroj pravdy: kořenový `build.gradle.kts`)
 - **Typ**: Multi-modul Kotlin/Spring Boot knihovna
 - **Repository**: https://github.com/petrbalat/klib
 - **Autor**: Petr Balát (petrbalat)
@@ -93,7 +93,7 @@ Správa a zpracování obrázků
 
 ### spring-boot-process
 Správa externích procesů
-- **Features**: watchdog v povinném PID namespace (`unshare` + `tini`), skupiny procesů, kontrola zdraví (`healthCheck`, `HealthProbe`, `RunProbe : AutoCloseable`, `ProbeResult`, `beforeStart`), `runProcess`, cyklus segmentů (`startCycle`/`playCycle`), `IntervalScheduler`, Kotlin DSL, autokonfigurace `klib.process.*` a Micrometer metriky s tagem `cause`
+- **Features**: watchdog v povinném PID namespace (`unshare` + `tini`), skupiny procesů, kontrola zdraví (`healthCheck`, `HealthProbe`, `RunProbe : AutoCloseable`, `ProbeResult`, `beforeStart`, `onEachReady`/`isReady`), Unix socket IPC (`queryUnixSocket`, `withUnixSocket`), `runProcess`, cyklus segmentů (`startCycle`/`playCycle`), `IntervalScheduler`, Kotlin DSL, autokonfigurace `klib.process.*` a Micrometer metriky s tagem `cause`
 - **Závislosti**: `:jdk` (`virtualThreadDispatcher`)
 - **Testy**: Linux testy v kontejneru se skutečným Chromium, `mpv` a LibreOffice (`./gradlew :spring-boot-process:dockerTest`)
 - **Dokumentace**: `spring-boot-process/README.md`

@@ -9,6 +9,7 @@ import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 class HealthProbesTest {
 
@@ -83,5 +84,26 @@ class HealthProbesTest {
         file.writeText("y")
         Files.setLastModifiedTime(file.toPath(), FileTime.from(Instant.now().plusSeconds(20)))
         assertEquals(ProbeResult.Healthy, probe.check())
+    }
+
+    @Test
+    fun `onClose zavolá close delegáta i přidaný úklid`() {
+        val calls = mutableListOf<String>()
+        val base = HealthProbe {
+            object : RunProbe {
+                override suspend fun check() = ProbeResult.Healthy
+                override fun close() {
+                    calls += "delegate"
+                }
+            }
+        }
+        val wrapped = base.onClose { calls += "cleanup" }
+
+        val runProbe = wrapped.attach(run())
+        assertEquals(ProbeResult.Healthy, runBlocking { runProbe.check() })
+        runProbe.close()
+
+        assertEquals(listOf("delegate", "cleanup"), calls)
+        assertTrue(outputActivity().onClose {}.containsOutputActivity())
     }
 }

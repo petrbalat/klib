@@ -2,6 +2,9 @@ package cz.petrbalat.klib.process
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.transformWhile
 import java.io.File
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -73,6 +76,32 @@ interface ManagedProcess {
 
     /** Zruší watchdog a počká na ukončení aktuálního PID namespace. */
     suspend fun stop()
+}
+
+/**
+ * Proces žije a pokud má zapnutou kontrolu zdraví, je ve stavu [ProcessHealth.Healthy]
+ * (není v rozběhu [ProcessHealth.Starting] ani v sérii selhání [ProcessHealth.Failing]).
+ */
+val ManagedProcess.isReady: Boolean
+    get() = isAlive && (health.value == ProcessHealth.Healthy || health.value == ProcessHealth.Unchecked)
+
+/**
+ * Spustí [block] při každém běhu procesu (včetně restartů), jakmile je proces připravený
+ * ([ProcessHealth.Healthy], nebo ihned bez kontroly zdraví). Při konci běhu, restartu nebo [ManagedProcess.stop]
+ * běžící [block] zruší; po [ProcessState.Stopped] nebo [ProcessState.GaveUp] normálně skončí.
+ */
+suspend fun ManagedProcess.onEachReady(block: suspend (ProcessState.Running) -> Unit) {
+    state.transformWhile { current ->
+        emit(current)
+        current !is ProcessState.Stopped && current !is ProcessState.GaveUp
+    }.collectLatest { current ->
+        if (current !is ProcessState.Running) return@collectLatest
+        if (health.value != ProcessHealth.Unchecked) {
+            health.first { it == ProcessHealth.Healthy }
+        }
+        if (state.value != current) return@collectLatest
+        block(current)
+    }
 }
 
 /**
