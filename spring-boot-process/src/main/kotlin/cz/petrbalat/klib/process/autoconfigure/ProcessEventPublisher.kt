@@ -15,7 +15,9 @@ internal class ProcessEventPublisher(
 ) : ProcessGroupsListener {
 
     override fun restarting(group: ProcessGroup, name: String, restarting: ProcessState.Restarting) =
-        publisher.publishEvent(ProcessRestartedEvent(owner, group.id, name, restarting.restarts, restarting.exitCode))
+        publisher.publishEvent(
+            ProcessRestartedEvent(owner, group.id, name, restarting.restarts, restarting.exitCode, restarting.cause)
+        )
 
     override fun gaveUp(group: ProcessGroup, giveUp: GiveUp) =
         publisher.publishEvent(ProcessGaveUpEvent(owner, group.id, giveUp))

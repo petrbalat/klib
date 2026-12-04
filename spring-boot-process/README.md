@@ -4,19 +4,28 @@ Správa externích procesů (přehrávače, Chromium, LibreOffice…) pro Spring
 
 Veřejné API je sjednoceno do balíčku `cz.petrbalat.klib.process` jako čisté Kotlin DSL, úzké handly (`ProcessGroups`,
 `ProcessGroup`, `ManagedProcess`, `ProcessCycle`, `IntervalScheduler`) a čtecí výsledky/události (`ProcessResult`,
-`ProcessFailedException`, `ProcessState`, `GiveUp`, `ProcessGaveUpEvent`, `ProcessRestartedEvent`, `Segment`,
+`ProcessFailedException`, `ProcessState`, `ProcessHealth`, `ExitCause`, `HealthCheck`, `HealthProbe`, `RunProbe`,
+`ProbeResult`, `ProcessRun`, `GiveUp`, `ProcessGaveUpEvent`, `ProcessRestartedEvent`, `Segment`,
 `IntervalHandle`, `EndReason`). Vlastní implementace (`cz.petrbalat.klib.process.internal`) i Spring Boot
 autokonfigurace (`cz.petrbalat.klib.process.autoconfigure`) jsou `internal` — mimo knihovnu je nelze vytvářet ani volat.
 
 - **`ProcessGroups`** — továrna a registr skupin (`withGroup`, `group`, `replaceGroup`, `find`), pojistka `close()`.
-  Ve Spring Bootu bean z autokonfigurace, který publikuje `ProcessRestartedEvent` a `ProcessGaveUpEvent` (s Micrometerem
-  z nich počítadla `klib.process.restarts` / `klib.process.gave_up`); bez Springu `processGroups { }`. Spring property
-  `owner` identifikuje jen události a metriky.
+  Ve Spring Bootu bean z autokonfigurace, který publikuje `ProcessRestartedEvent` (s `cause: ExitCause`) a `ProcessGaveUpEvent`
+  (s `GiveUp.cause`; s Micrometerem z nich počítadla `klib.process.restarts` a `klib.process.gave_up` s tagem `cause`);
+  bez Springu `processGroups { }`. Spring property `owner` identifikuje jen události a metriky.
 - **`ProcessGroup`** — procesy jedné jednotky práce (`group.start(name) { }`). Název procesu je ve skupině klíčem.
-  Každý spravovaný proces má watchdog s restarty podle politiky (nulování po stabilním běhu) a vlastní PID namespace,
-  který se při `stop()` ukončí (SIGTERM → `gracefulStop` → SIGKILL; `Duration.ZERO` = rovnou SIGKILL), rotace logu,
-  `state: StateFlow<ProcessState>`. Nepoužívaný stdin se při startu uzavře, proces dostane EOF. `group.stop()` zastaví
-  navázané cykly a vlastní PID namespaces; lze ho volat i z callbacků `onRestarting` a `onGaveUp`.
+  Každý spravovaný proces má watchdog s restarty podle politiky (nulování po stabilním běhu — s health checkem jen
+  z doby ve stavu `Healthy`), `beforeStart { }` (před každým startem i restartem), volitelnou kontrolu zdraví (`healthCheck`),
+  a vlastní PID namespace, který se při `stop()` ukončí (SIGTERM → `gracefulStop` → SIGKILL; `Duration.ZERO` = rovnou SIGKILL),
+  rotaci logu, `state: StateFlow<ProcessState>` a `health: StateFlow<ProcessHealth>`. Nepoužívaný stdin se při startu uzavře,
+  proces dostane EOF. `group.stop()` zastaví navázané cykly a vlastní PID namespaces; lze ho volat i z callbacků
+  `onRestarting` a `onGaveUp`.
+- **Kontrola zdraví (`healthCheck`)** — volitelná sonda připojená k běhu procesu (`HealthProbe` → stavová `RunProbe : AutoCloseable`
+  uklízená v `finally`). Watchdog ji pravidelně volá na virtuálních vláknech mimo své vlákno (`startupEvery` během rozběhu
+  do `startup`, pak `every`, s limitem `timeout`). `ProbeResult.Fatal` ukončí běh ihned; jinak po `failures` neúspěších
+  watchdog proces zabije a restartuje přes stejnou politiku jako pád (`ExitCause.Unhealthy`). První úspěch přepne
+  `health` na `ProcessHealth.Healthy` (signál připravenosti). Vestavěné sondy: `responds`, `progresses`, `fileActivity`
+  a `outputActivity()`.
 - **`runProcess`** — jednorázový příkaz (suspend), souběžné čtení výstupu se stropem, timeout s jistým návratem,
   stdin, `checkSuccess()`. Výchozí je přímé spuštění (timeout a zrušení ukončí jen přímý proces, funguje `sudo`);
   `isolated = true` ho spustí v PID namespace — s příkazem skončí i jeho potomci. Pro navázání na životní cyklus
@@ -104,6 +113,8 @@ suspend fun play(action: Action) = processGroups.withGroup("action-${action.id}"
         command("chromium", "--kiosk") { option("--app=", action.url); flag("--incognito", action.private) }
         env("DISPLAY", ":0")
         logToFile()                                  // <logs-directory>/chromium.log
+        beforeStart { lockFile.delete() }            // běží před prvním startem i před každým restartem
+        healthCheck(every = 10.seconds, startup = 30.seconds) { checkRendererReady() }
         restart { maxRestarts = 10 }                 // úprava výchozí politiky z klib.process.restart.*
         onGaveUp { showErrorScreen(action, it) }     // mimo watchdog; smí skupinu zastavit
     }
@@ -137,10 +148,10 @@ scheduler.schedule(action.id, action.start, action.end) {
 }
 
 @EventListener
-fun onGaveUp(event: ProcessGaveUpEvent) { /* event.groupId, event.giveUp (name, restarts, logFile) */ }
+fun onGaveUp(event: ProcessGaveUpEvent) { /* event.groupId, event.giveUp (name, restarts, logFile, cause) */ }
 
 @EventListener
-fun onRestarted(event: ProcessRestartedEvent) { /* event.groupId, event.name, event.restarts, event.exitCode */ }
+fun onRestarted(event: ProcessRestartedEvent) { /* event.groupId, event.name, event.restarts, event.exitCode, event.cause */ }
 ```
 
 Bez Springu: `val groups = processGroups { logsDirectory = …; onGaveUp { group, giveUp -> … } }`,
@@ -195,7 +206,7 @@ group.runProcess(listOf("sh", "-c", "piper --output-raw | aplay -")) {
 `dockerTest` ověřuje celý Linux test suite na CDC-like image (Debian trixie, JRE 25, uid 1000, skupiny zařízení,
 `tini -s`, shell s `exec java`). Před spuštěním `dockerTestPreflight` ověří namespace; bez něj se `dockerTest`
 přeskočí s varováním, s `-Pklib.process.requirePidNamespace=true` (GoCD) build selže. Používá stejné
-capabilities/security options jako CDC (včetně `apparmor=unconfined`), bez `--privileged` a bez hostitelských cgroups. Testovací image nemá Wayland ani skutečná zařízení; obsahuje Chromium a LibreOffice Impress pro testy
+capabilities/security options jako CDC (včetně `apparmor=unconfined`), bez `--privileged` a bez hostitelských cgroups. Testovací image nemá Wayland ani skutečná zařízení; obsahuje Chromium, `mpv` a LibreOffice Impress pro testy
 se skutečnými aplikacemi (headless).
 
 Verzi lze lokálně publikovat pro CDC přes `./gradlew :spring-boot-process:publishToMavenLocal`; běžná publikace do

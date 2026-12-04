@@ -23,6 +23,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
@@ -252,5 +253,65 @@ class ProcessDslTest {
         assertEquals(second, groups.find("rep-1"))
         assertIs<ProcessState.Running>(second.state.value["second"])
         second.stop()
+    }
+
+    @Test
+    fun `healthCheck a beforeStart v processSpec, skupině i segmentu, outputActivity vyžaduje log`() {
+        var prepared = 0
+        val spec = processSpec {
+            command("sleep", "10")
+            beforeStart { prepared++ }
+            healthCheck(every = 2.seconds, timeout = 1.seconds, failures = 4, startup = 5.seconds, startupEvery = 500.milliseconds) { true }
+        }
+        assertNotNull(spec.health)
+        assertEquals(2.seconds, spec.health.every)
+        assertEquals(500.milliseconds, spec.health.startupEvery)
+        spec.beforeStart?.invoke()
+        assertEquals(1, prepared)
+
+        val seg = segment(10.seconds) {
+            command("mpv", "--fs", "/tmp/a.mp4")
+            beforeStart { prepared++ }
+            healthCheck(progresses { 1 }, every = 3.seconds)
+        }
+        assertEquals(3.seconds, seg.spec.health?.every)
+        assertEquals(1.seconds, seg.spec.health?.startupEvery)
+        seg.spec.beforeStart?.invoke()
+        assertEquals(2, prepared)
+
+        // outputActivity funguje před i po logTo / logToFile
+        val log = File(logs, "out.log")
+        val beforeLog = processSpec {
+            command("true")
+            healthCheck(outputActivity())
+            logTo(log)
+        }
+        assertEquals(OutputActivityProbe, beforeLog.health?.probe)
+
+        val group = groups.group("dsl-health", scope) as DefaultProcessGroup
+        try {
+            val groupWithLog = GroupProcessBuilder(group.defaults.logsDirectory, group.defaults).apply {
+                command("true")
+                logToFile("app")
+                healthCheck(outputActivity())
+            }.build()
+            assertEquals(OutputActivityProbe, groupWithLog.health?.probe)
+        } finally {
+            runBlocking { group.stop() }
+        }
+
+        // bez logu musí sestavení selhat hned
+        assertFailsWith<IllegalStateException> {
+            processSpec {
+                command("true")
+                healthCheck(outputActivity())
+            }
+        }
+        assertFailsWith<IllegalStateException> {
+            segment(5.seconds) {
+                command("true")
+                healthCheck(outputActivity())
+            }
+        }
     }
 }

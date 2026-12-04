@@ -130,7 +130,7 @@ internal class DefaultProcessGroup(
 
                     is ProcessState.GaveUp -> {
                         val logFile = (process.spec.output as? ProcessOutput.ToFile)?.file
-                        val giveUp = GiveUp(process.spec.name, s.restarts, logFile)
+                        val giveUp = GiveUp(process.spec.name, s.restarts, logFile, s.cause)
                         notify {
                             listener.gaveUp(this, giveUp)
                             hooks.gaveUp(giveUp)

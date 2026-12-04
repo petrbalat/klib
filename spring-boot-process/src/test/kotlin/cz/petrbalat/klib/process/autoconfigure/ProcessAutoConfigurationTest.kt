@@ -1,7 +1,9 @@
 package cz.petrbalat.klib.process.autoconfigure
 
+import cz.petrbalat.klib.process.ExitCause
 import cz.petrbalat.klib.process.ProcessGaveUpEvent
 import cz.petrbalat.klib.process.ProcessGroups
+import cz.petrbalat.klib.process.ProcessRestartedEvent
 import cz.petrbalat.klib.process.ProcessState
 import cz.petrbalat.klib.process.RequiresPidNamespace
 import cz.petrbalat.klib.process.await
@@ -177,9 +179,46 @@ class ProcessAutoConfigurationTest {
             }
 
             val registry = context.getBean(MeterRegistry::class.java)
-            waitUntil { registry.counter("klib.process.gave_up", "owner", "it-test").count() == 1.0 }
-            assertEquals(2.0, registry.counter("klib.process.restarts", "owner", "it-test").count())
+            waitUntil { registry.counter("klib.process.gave_up", "owner", "it-test", "cause", "exited").count() == 1.0 }
+            assertEquals(2.0, registry.counter("klib.process.restarts", "owner", "it-test", "cause", "exited").count())
         }
+    }
+
+    @Test
+    @RequiresPidNamespace
+    fun `ProcessRestartedEvent, ProcessGaveUpEvent a Micrometer nesou cause Unhealthy`() {
+        runner.withBean(MeterRegistry::class.java, { SimpleMeterRegistry() })
+            .withBean(HealthEventsListener::class.java)
+            .run { context ->
+                val groups = context.getBean(ProcessGroups::class.java)
+                val listener = context.getBean(HealthEventsListener::class.java)
+                val registry = context.getBean(MeterRegistry::class.java)
+
+                val group = groups.group("unhealthy-events", scope)
+                group.start("player") {
+                    command("sleep", "1000")
+                    gracefulStop = 100.milliseconds
+                    restart { maxRestarts = 1; delay = 30.milliseconds }
+                    healthCheck(
+                        every = 40.milliseconds,
+                        startupEvery = 30.milliseconds,
+                        failures = 1,
+                        startup = kotlin.time.Duration.ZERO,
+                    ) { false }
+                }
+
+                waitUntil { listener.gaveUp.isNotEmpty() && listener.restarted.isNotEmpty() }
+                assertEquals(ExitCause.Unhealthy, listener.restarted.single().cause)
+                assertEquals(ExitCause.Unhealthy, listener.gaveUp.single().giveUp.cause)
+                assertEquals(
+                    1.0,
+                    registry.counter("klib.process.restarts", "owner", "it-test", "cause", "unhealthy").count(),
+                )
+                assertEquals(
+                    1.0,
+                    registry.counter("klib.process.gave_up", "owner", "it-test", "cause", "unhealthy").count(),
+                )
+            }
     }
 
     @Test
@@ -228,6 +267,21 @@ class ProcessAutoConfigurationTest {
         @EventListener
         fun onGaveUp(event: ProcessGaveUpEvent) {
             events += event
+        }
+    }
+
+    class HealthEventsListener {
+        val restarted = CopyOnWriteArrayList<ProcessRestartedEvent>()
+        val gaveUp = CopyOnWriteArrayList<ProcessGaveUpEvent>()
+
+        @EventListener
+        fun onRestarted(event: ProcessRestartedEvent) {
+            restarted += event
+        }
+
+        @EventListener
+        fun onGaveUp(event: ProcessGaveUpEvent) {
+            gaveUp += event
         }
     }
 

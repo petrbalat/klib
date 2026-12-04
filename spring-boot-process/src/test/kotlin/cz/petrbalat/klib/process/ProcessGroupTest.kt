@@ -458,6 +458,47 @@ class ProcessGroupTest {
         }
     }
 
+    @Test
+    @RequiresPidNamespace
+    fun `onRestarting, onGaveUp a listener dostanou cause Unhealthy`() {
+        val restartedCauses = CopyOnWriteArrayList<ExitCause>()
+        val processGaveUps = CopyOnWriteArrayList<GiveUp>()
+        val listenerRestarts = CopyOnWriteArrayList<ProcessState.Restarting>()
+        val listenerGaveUps = CopyOnWriteArrayList<GiveUp>()
+
+        val group = DefaultProcessGroup(
+            "hc-group",
+            scope,
+            ProcessDefaults(logsDirectory = logs),
+            object : ProcessGroupListener {
+                override fun restarted(group: ProcessGroup, name: String, restarting: ProcessState.Restarting) {
+                    listenerRestarts += restarting
+                }
+
+                override fun gaveUp(group: ProcessGroup, giveUp: GiveUp) {
+                    listenerGaveUps += giveUp
+                }
+            },
+        )
+
+        group.start("player") {
+            command("sleep", "1000")
+            gracefulStop = 100.milliseconds
+            restart { maxRestarts = 1; delay = 30.milliseconds; stableRun = Duration.INFINITE }
+            healthCheck(every = 40.milliseconds, startupEvery = 30.milliseconds, failures = 1, startup = Duration.ZERO) {
+                false
+            }
+            onRestarting { restartedCauses += it.cause }
+            onGaveUp { processGaveUps += it }
+        }
+
+        waitUntil { processGaveUps.isNotEmpty() && listenerGaveUps.isNotEmpty() }
+        assertEquals(listOf(ExitCause.Unhealthy), restartedCauses)
+        assertEquals(listOf(ExitCause.Unhealthy), listenerRestarts.map { it.cause })
+        assertEquals(ExitCause.Unhealthy, processGaveUps.single().cause)
+        assertEquals(ExitCause.Unhealthy, listenerGaveUps.single().cause)
+    }
+
     private companion object {
         const val RACE_ROUNDS = 100
     }

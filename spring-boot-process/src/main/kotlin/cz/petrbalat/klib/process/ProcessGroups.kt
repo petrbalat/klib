@@ -7,7 +7,12 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /** Watchdog vyčerpal restarty. Strukturovaná informace — text pro uživatele si sestaví aplikace. */
-data class GiveUp(val name: String, val restarts: Int, val logFile: File? = null)
+data class GiveUp(
+    val name: String,
+    val restarts: Int,
+    val logFile: File? = null,
+    val cause: ExitCause = ExitCause.Exited,
+)
 
 /** Stav procesu pro UI a testy (čekání na [Running] místo pollingu). */
 sealed interface ProcessState {
@@ -17,10 +22,17 @@ sealed interface ProcessState {
     data class Running(val pid: Long, val restarts: Int) : ProcessState
 
     /** čeká na další restart číslo [restarts]; [exitCode] null = selhalo spuštění */
-    data class Restarting(val restarts: Int, val exitCode: Int?) : ProcessState
+    data class Restarting(
+        val restarts: Int,
+        val exitCode: Int?,
+        val cause: ExitCause = ExitCause.Exited,
+    ) : ProcessState
 
     /** vyčerpán limit restartů */
-    data class GaveUp(val restarts: Int) : ProcessState
+    data class GaveUp(
+        val restarts: Int,
+        val cause: ExitCause = ExitCause.Exited,
+    ) : ProcessState
 
     /** [ManagedProcess.stop] nebo zrušený scope */
     data object Stopped : ProcessState
@@ -35,12 +47,19 @@ class ProcessGaveUpEvent(val owner: String, val groupId: String, val giveUp: Giv
 }
 
 /**
- * Proces skupiny spadl a watchdog ho restartuje ([restarts]. restart; [exitCode] null = selhalo spuštění).
+ * Proces skupiny spadl nebo byl ukončen jako nezdravý a watchdog ho restartuje ([restarts]. restart; [exitCode] null = selhalo spuštění).
  * Publikuje se sekvenčně mimo watchdog.
  */
-class ProcessRestartedEvent(val owner: String, val groupId: String, val name: String, val restarts: Int, val exitCode: Int?) {
+class ProcessRestartedEvent(
+    val owner: String,
+    val groupId: String,
+    val name: String,
+    val restarts: Int,
+    val exitCode: Int?,
+    val cause: ExitCause = ExitCause.Exited,
+) {
     override fun toString(): String =
-        "ProcessRestartedEvent(owner=$owner, groupId=$groupId, name=$name, restarts=$restarts, exitCode=$exitCode)"
+        "ProcessRestartedEvent(owner=$owner, groupId=$groupId, name=$name, restarts=$restarts, exitCode=$exitCode, cause=$cause)"
 }
 
 /**
@@ -49,6 +68,7 @@ class ProcessRestartedEvent(val owner: String, val groupId: String, val name: St
 interface ManagedProcess {
     val name: String
     val state: StateFlow<ProcessState>
+    val health: StateFlow<ProcessHealth>
     val isAlive: Boolean
 
     /** Zruší watchdog a počká na ukončení aktuálního PID namespace. */

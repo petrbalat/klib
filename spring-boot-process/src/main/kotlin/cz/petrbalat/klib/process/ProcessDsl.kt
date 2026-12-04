@@ -8,6 +8,7 @@ import cz.petrbalat.klib.process.internal.RestartPolicy
 import cz.petrbalat.klib.process.internal.defaultName
 import java.io.File
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 /** Buildery DSL — ve vnořeném bloku (`restart { }` uvnitř `start { }`) nejdou implicitně volat metody vnějšího. */
 @DslMarker
@@ -82,8 +83,11 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
     /** SIGTERM → čekání → SIGKILL */
     var gracefulStop: Duration = gracefulStop
 
+    var health: HealthCheck? = null
+
     private var command: List<String>? = null
     private val environment = LinkedHashMap<String, String>()
+    private var beforeStartHook: (() -> Unit)? = null
 
     fun command(executable: String, vararg args: String, block: CommandBuilder.() -> Unit = {}) {
         command = CommandBuilder(executable, args).apply(block).build()
@@ -101,6 +105,34 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
         environment += values
     }
 
+    /** Úklid nebo příprava před každým spuštěním procesu (i před každým restartem). */
+    fun beforeStart(block: () -> Unit) {
+        beforeStartHook = block
+    }
+
+    fun healthCheck(
+        probe: HealthProbe,
+        every: Duration = 10.seconds,
+        timeout: Duration = 5.seconds,
+        failures: Int = 3,
+        startup: Duration = 30.seconds,
+        startupEvery: Duration = minOf(every, 1.seconds),
+    ) {
+        health = HealthCheck(probe, every, timeout, failures, startup, startupEvery)
+    }
+
+    /** Zkratka pro `healthCheck(responds(check), …)`. */
+    fun healthCheck(
+        every: Duration = 10.seconds,
+        timeout: Duration = 5.seconds,
+        failures: Int = 3,
+        startup: Duration = 30.seconds,
+        startupEvery: Duration = minOf(every, 1.seconds),
+        check: suspend (ProcessRun) -> Boolean,
+    ) {
+        health = HealthCheck(responds(check), every, timeout, failures, startup, startupEvery)
+    }
+
     /** stdout+stderr do [file] s rotací při (re)startu */
     fun logTo(file: File, maxBytes: Long = DEFAULT_MAX_LOG_BYTES) {
         output = ProcessOutput.ToFile(file, maxBytes)
@@ -114,14 +146,20 @@ abstract class CommonProcessBuilder internal constructor(gracefulStop: Duration)
     internal fun spec(restart: RestartPolicy): ProcessSpec {
         val command = checkNotNull(command) { "command is not set" }
         val resolvedName = name ?: defaultName(command)
+        val resolvedOutput = outputResolver(resolvedName)
+        if (health?.probe === OutputActivityProbe) {
+            check(resolvedOutput is ProcessOutput.ToFile) { "outputActivity() requires logTo() or logToFile()" }
+        }
         return ProcessSpec(
             command = command,
             name = resolvedName,
             environment = environment.toMap(),
             workingDirectory = workingDirectory,
-            output = outputResolver(resolvedName),
+            output = resolvedOutput,
             restart = restart,
             gracefulStop = gracefulStop,
+            health = health,
+            beforeStart = beforeStartHook,
         )
     }
 }

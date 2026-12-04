@@ -1,5 +1,6 @@
 package cz.petrbalat.klib.process.internal
 
+import cz.petrbalat.klib.process.HealthCheck
 import java.io.File
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
@@ -20,6 +21,9 @@ internal data class ProcessSpec(
     val restart: RestartPolicy = RestartPolicy(),
     /** SIGTERM → čekání → SIGKILL; [Duration.ZERO] = rovnou SIGKILL */
     val gracefulStop: Duration = 5.seconds,
+    val health: HealthCheck? = null,
+    /** úklid/příprava volaná před prvním startem i každým restartem */
+    val beforeStart: (() -> Unit)? = null,
 ) {
     init {
         require(command.isNotEmpty()) { "command must not be empty" }
@@ -27,10 +31,10 @@ internal data class ProcessSpec(
         require(!gracefulStop.isNegative()) { "gracefulStop must not be negative" }
     }
 
-    // env může nést tajemství (tokeny) — do logů jen názvy proměnných
+    // env může nést tajemství (tokeny) — do logů jen názvy proměnných; beforeStart lambda se nevypisuje
     override fun toString(): String =
         "ProcessSpec(name=$name, command=$command, environment=${environment.keys}, workingDirectory=$workingDirectory, " +
-            "output=$output, restart=$restart, gracefulStop=$gracefulStop)"
+            "output=$output, restart=$restart, gracefulStop=$gracefulStop, health=$health)"
 }
 
 /** název binárky — výchozí [ProcessSpec.name] */

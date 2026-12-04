@@ -46,11 +46,12 @@ video (mpv), Chromium i LibreOffice se v namespace přehrávají.
 
 Tři vrstvy; Spring zná jen `autoconfigure`:
 
-- **Jádro (`cz.petrbalat.klib.process`, bez Springu)** — `ProcessSpec` (neměnný popis procesu), `ManagedProcess`
-  (watchdog), `RestartBudget`, `ProcessGroup`, `ProcessGroups` (továrna + registr, `ProcessGroupsListener`),
+- **Jádro (`cz.petrbalat.klib.process`, bez Springu)** — `ProcessSpec` (neměnný popis procesu včetně `health` a `beforeStart`),
+  `ManagedProcess` (watchdog, `state` + `health`), `RestartBudget`, `HealthCheck` / `HealthProbes` / `HealthTracker`,
+  `ProcessGroup`, `ProcessGroups` (továrna + registr, `ProcessGroupsListener`),
   top-level `runProcess`, `ProcessOutput` + `rotateLog`; všechny spravované procesy běží v PID namespace.
-  DSL: `ProcessDsl.kt` (`command`, `sudo`, `processSpec`, buildery) a `processGroupDsl.kt` (`group.start(name) { }`,
-  `withGroup`, `processGroups { }`).
+  DSL: `ProcessDsl.kt` (`command`, `sudo`, `processSpec`, buildery s `beforeStart` a `healthCheck`) a
+  `processGroupDsl.kt` (`group.start(name) { }`, `withGroup`, `processGroups { }`).
 - **`autoconfigure`** (jen s `klib.process.owner`) — `ProcessProperties` (`klib.process.*`), bean `ProcessGroups`
   s `ProcessEventPublisher` (listener → `ProcessRestartedEvent` / `ProcessGaveUpEvent`), `MicrometerProcessMetrics`.
   Registrace v `META-INF/spring/...AutoConfiguration.imports`.
@@ -83,6 +84,16 @@ Po `ProcessGroup.stop()` se notifikace už nevolají. Protože notifikátor bě�
 mimo navázaný cyklus normálně počká na úplné zastavení bez `ThreadLocal`. (`ManagedProcess.onStateChange` stále běží
 na watchdogu, proto si `ManagedProcess.Run.stop()` nechává větev `if (gaveUp) job.cancel()`.)
 
+### Kontrola zdraví (`HealthCheck` / `HealthTracker`)
+`DefaultManagedProcess.Run.awaitEnd` spouští při `spec.health != null` vedle čekání na `onExit()` i monitor korutinu a vybírá
+přes `select` mezi koncem procesu (`ExitCause.Exited`) a `unhealthySignal` (`ExitCause.Unhealthy`); o případné `terminate`
+se stará výhradně `awaitEnd` po `monitor.cancelAndJoin()`, bez souběhu s monitorem. Každý běh dostane vlastní `RunProbe`
+(`AutoCloseable` — watchdog v `finally` vždy volá `close()`). Sondy běží na sdíleném `virtualThreadDispatcher` mimo watchdog
+a při přetečení `timeout` se nová nespustí, dokud visící běží. Během rozběhu (`startup`) se sonduje každých `startupEvery`;
+`ProbeResult.Fatal` ukončí běh ihned bez čekání na `failures`. `resetIfStable` s health checkem počítá jen nejdelší souvislý
+úsek v `ProcessHealth.Healthy` a běh bez jediného úspěchu budget nevynuluje. `beforeStart` na `CommonProcessBuilder` se volá
+před každým startem i restartem.
+
 ### Vypnutí kontextu
 `ProcessGroups` je `AutoCloseable` — Spring volá odvozenou destroy metodu `close()` (stejné pořadí jako
 `DisposableBean`), záměrně ne `SmartLifecycle`: `Lifecycle.stop()` by běžel před `@PreDestroy` aplikace a zabil procesy
@@ -96,7 +107,8 @@ dřív, než je aplikace zastaví sama. `close()` je jen pojistka pro nezastaven
 ### Volitelný Micrometer
 `micrometer-core` je `compileOnly`. Na Micrometer smí sahat jen `MicrometerProcessMetrics` a vnořená
 `MetricsConfiguration` (`@ConditionalOnClass`) — bez Micrometeru na classpath se tak nenačtou. Metriky jsou jen
-`@EventListener` na eventy skupin; `ProcessGroups` o nich neví. `@AutoConfiguration(afterName = ...)` uvádí `CompositeMeterRegistryAutoConfiguration`
+`@EventListener` na eventy skupin (`klib.process.restarts` a `klib.process.gave_up` s tagem `cause` pro všechny hodnoty `ExitCause`);
+`ProcessGroups` o nich neví. `@AutoConfiguration(afterName = ...)` uvádí `CompositeMeterRegistryAutoConfiguration`
 v balíčku Boot 4 i Boot 3 — bez toho `@ConditionalOnBean(MeterRegistry)` bean nenajde.
 
 ## Konvence a invarianty
@@ -125,11 +137,11 @@ v balíčku Boot 4 i Boot 3 — bez toho `@ConditionalOnBean(MeterRegistry)` bea
   a soubory, `fixture(name)` vrací cestu ke skriptu ze `src/test/resources/fixtures` — spouští se vždy jako
   `listOf("sh", fixture("x.sh"))`, takže na spustitelných právech po kopírování resources nezáleží.
 - Fixtures simulují konkrétní chování: `forker.sh` (Chromium s renderery), `ignore-term.sh` (ignoruje SIGTERM),
-  `crash-loop.sh` (pád s kódem 3), `chatty.sh` (výstup > 64 KB).
-- `ChromiumProcessTest` a `LibreOfficeProcessTest` (`@RequiresDockerTestImage`) spouštějí skutečné aplikace z image
-  s volbami CDC, jen `--headless`: stop přes SIGTERM bez eskalace, úklid zygote/rendereru a `oosplash`/`soffice.bin`,
-  restart po pádu se starými zámky. Zjištěné chování: v PID namespace ProcessSingleton Chromia nezastaví druhou
-  instanci nad stejným profilem (souběžná Chromia potřebují vlastní `--user-data-dir`); první start nového profilu
+  `crash-loop.sh` (pád s kódem 3), `chatty.sh` (výstup > 64 KB), `heartbeat.sh` (pravidelný zápis na výstup pro test `SIGSTOP` + `outputActivity()`).
+- `ManagedProcessHealthTest` (`@RequiresPidNamespace`) ověřuje mechaniku health checku, `Fatal`, visící sondy, `RunProbe.close()`, `beforeStart`, `resetIfStable` nad `Healthy` úsekem, `heartbeat.sh` + `SIGSTOP` i přechody `ProcessHealth`.
+- `ChromiumProcessTest`, `MpvProcessTest` a `LibreOfficeProcessTest` (`@RequiresDockerTestImage`) spouštějí skutečné aplikace z image
+  s volbami CDC (headless): Chromium stop přes SIGTERM, restart po pádu se starými zámky a CDP WebSocket sondu (`Runtime.evaluate`, zamrzlý browser, zabitý i zamrzlý renderer); `mpv` IPC přes `UnixDomainSocketAddress` (`time-pos` + `progresses`, pauza přes IPC, `SIGSTOP`); LibreOffice `oosplash`/`soffice.bin` a zámky. Zjištěné chování: v PID namespace ProcessSingleton Chromia nezastaví druhou
+  instanci nad stejným profilem (souběžná Chromia potřebují vlastní `--user-data-dir`); Chromium v `/proc/<pid>/cmdline` potomků nahrazuje `\0` mezerami a vedle rendereru stránky pouští i `--top-chrome-webui`; první start nového profilu
   LibreOffice spouští `soffice.bin` dvakrát (PID až po načtení dokumentu); `.~lock.<dokument>#` vzniká i s `--view`,
   zámek z jiného profilu headless start ukončí kódem 0.
 - Podmínky v `testConditions.kt`: test, který spouští spravovaný proces (`ManagedProcess`, `start`, segment cyklu,

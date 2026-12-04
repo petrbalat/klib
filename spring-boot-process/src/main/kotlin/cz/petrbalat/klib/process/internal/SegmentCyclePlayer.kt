@@ -1,6 +1,7 @@
 package cz.petrbalat.klib.process.internal
 
 import cz.petrbalat.klib.jdk.virtualThreadDispatcher
+import cz.petrbalat.klib.process.ExitCause
 import cz.petrbalat.klib.process.ProcessCycle
 import cz.petrbalat.klib.process.ProcessState
 import cz.petrbalat.klib.process.Segment
@@ -21,6 +22,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -133,11 +135,22 @@ internal class SegmentCyclePlayer(
                 launch { runSafely("Segment side action failed", Unit) { action() } }
             }
             try {
-                // spadlý proces (RestartPolicy.NEVER → GaveUp) segment ukončí dřív — jinak by obrazovka zůstala prázdná
-                val crashed = withTimeoutOrNull(duration) { process.state.first { it is ProcessState.GaveUp } } != null
-                if (crashed) {
-                    logger.warn("Segment process {} exited after {} — skipping to the next segment",
-                        process.spec.name, startedAt.elapsedNow())
+                // spadlý nebo nezdravý proces (RestartPolicy.NEVER → GaveUp) segment ukončí dřív
+                val gaveUp = withTimeoutOrNull(duration) {
+                    process.state.filterIsInstance<ProcessState.GaveUp>().first()
+                }
+                if (gaveUp != null) {
+                    val verb = when (gaveUp.cause) {
+                        ExitCause.Exited -> "exited"
+                        ExitCause.LaunchFailed -> "failed to start"
+                        ExitCause.Unhealthy -> "became unhealthy"
+                    }
+                    logger.warn(
+                        "Segment process {} {} after {} — skipping to the next segment",
+                        process.spec.name,
+                        verb,
+                        startedAt.elapsedNow(),
+                    )
                     // pojistka proti těsné smyčce, když padají všechny segmenty
                     delay(minSegment - startedAt.elapsedNow())
                 }

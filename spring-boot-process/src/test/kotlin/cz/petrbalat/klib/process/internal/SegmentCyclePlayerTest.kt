@@ -1,6 +1,9 @@
 package cz.petrbalat.klib.process.internal
 
+import cz.petrbalat.klib.process.HealthProbe
+import cz.petrbalat.klib.process.ProbeResult
 import cz.petrbalat.klib.process.RequiresPidNamespace
+import cz.petrbalat.klib.process.RunProbe
 import cz.petrbalat.klib.process.Segment
 import cz.petrbalat.klib.process.SegmentBuilder
 import cz.petrbalat.klib.process.fixture
@@ -20,6 +23,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.*
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.measureTime
@@ -548,6 +552,37 @@ class SegmentCyclePlayerTest {
         player.start("second") { listOf(next) }
         waitUntil { next.isAlive }
         player.stop()
+    }
+
+    @Test
+    @RequiresPidNamespace
+    fun `nezdravý segment skončí před svou délkou a pokračuje další segment, sonda se zavře`() = runBlocking {
+        val events = ConcurrentLinkedQueue<String>()
+        val probeClosed = AtomicBoolean(false)
+        val probe = HealthProbe {
+            object : RunProbe {
+                override suspend fun check(): ProbeResult = ProbeResult.Unhealthy("frozen")
+                override fun close() {
+                    probeClosed.set(true)
+                }
+            }
+        }
+        val frozen = segment(10_000) {
+            gracefulStop = 100.milliseconds
+            prepare { events.add("frozen") }
+            healthCheck(probe, every = 40.milliseconds, startupEvery = 30.milliseconds, failures = 2, startup = Duration.ZERO)
+        }
+        val next = segment(SEGMENT_MS) { prepare { events.add("next") } }
+
+        val started = kotlin.time.TimeSource.Monotonic.markNow()
+        player.start("test-unhealthy-segment") { listOf(frozen, next) }
+
+        waitUntil(5.seconds) { "next" in events }
+        player.stop()
+
+        assertTrue(started.elapsedNow() < 2.seconds, "nezdravý segment nesmí blokovat celou délku 10s")
+        assertTrue(probeClosed.get(), "sonda nezdravého segmentu se musí zavřít")
+        assertEquals(listOf("frozen", "next"), events.toList().take(2))
     }
 
     // ============================================================
