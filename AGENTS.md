@@ -2,7 +2,7 @@
 
 `klib` je multimodulová Kotlin/Spring Boot **knihovna** (ne aplikace) — sada utilit rozdělená do nezávisle publikovatelných modulů, aby každý projekt mohl záviset jen na tom, co potřebuje. Publikuje se do GitHub Packages pod group `io.github.petrbalat`, základní balíček `cz.petrbalat.klib`.
 
-Technologie: Kotlin 2.4.20, Java 25 (source/target), Spring Boot 4.1.1 / Spring 7 / Spring Security 7, Gradle 9.4.1 (Kotlin DSL), JUnit 5. Kotlin compiler běží s `-Xjsr305=strict -Xjvm-default=all -progressive`.
+Technologie: Kotlin 2.4.21, Java 25 (source/target), Spring Boot 4.2 / Spring Framework 7.1 / Spring Security 7.2, Gradle 9.4.1 (Kotlin DSL), JUnit 5. Kotlin compiler běží s `-Xjsr305=strict -Xjvm-default=all -progressive`.
 
 > Pozn.: `docs/project-info.md` je podrobná referenční dokumentace po modulech (může zaostávat). Při nesouladu věř `build.gradle.kts`.
 
