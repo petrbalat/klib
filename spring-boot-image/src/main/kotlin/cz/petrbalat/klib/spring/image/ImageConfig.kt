@@ -17,20 +17,10 @@ import kotlin.io.path.Path
 class ImageConfig(
     @Value("\${klib.image.host}") private val host: String,
     @Value("\${klib.image.baseUrl}") private val baseUrl: String,
-
-    @Value("\${klib.image.user}") private val user: String?,
-    @Value("\${klib.image.password}") private val password: String?,
 ) {
 
     @Bean
-    fun template(): ImageService {
-        if (user.isNullOrBlank() || password.isNullOrBlank()) {
-            val path = Path(host)
-            return FileSystemImageService(path, baseUrl = baseUrl)
-        }
-
-        return FtpImageService(host, user = user, password = password, baseUrl = baseUrl)
-    }
+    fun template(): ImageService = FileSystemImageService(Path(host), baseUrl = baseUrl)
 
 }
 

@@ -25,15 +25,15 @@ Publikace čte token z `ossrhPassword` v `gradle.properties` (v gitignore, není
 
 ### Graf závislostí modulů
 - **`jdk`** — základní čistě JVM utility (datetime, collections, io, http, delegate cache, math, string, ssl, xml). Skoro všechny závislosti jsou `compileOnly` (coroutines, jackson, slf4j), aby si konzumenti přinesli vlastní verze. Většina Spring modulů závisí na `jdk`.
-- Spring moduly (`spring-boot-web`, `spring-boot-jwt`, `spring-boot-mail`, `spring-boot-image`, `spring-boot-graphql`) — každý závisí na `:jdk` plus na příslušném Spring starteru.
+- Spring moduly (`spring-boot-web`, `spring-boot-mail`, `spring-boot-image`, `spring-boot-graphql`) — každý závisí na `:jdk` plus na příslušném Spring starteru.
 - `spring-boot-process` — správa externích procesů (watchdog, skupiny s tagem, úklid sirotků, `runProcess`, `IntervalScheduler`, Kotlin DSL) + autokonfigurace `klib.process.*`. Nezávisí na `jdk`. Linux testy běží v kontejneru: `./gradlew :spring-boot-process:dockerTest` (`buildSrc/.../dockerTest.kt`, `registerDockerTest()`), viz `spring-boot-process/README.md`.
-- Samostatné moduly — `geom` (PostGIS / lat-long + Jackson serializery), `retrofit2` (interceptory), `pdf`, `qr`, `ftp`.
+- Samostatné moduly — `pdf`, `qr`.
 
 ### Konvence, které dodržuje každý modul (vzorem je `jdk/build.gradle.kts`)
 - Aplikuje pluginy `org.springframework.boot` + `kotlin("jvm")`, ale **`bootJar` je vypnutý a obyčejný `jar` zapnutý** — jde o knihovny, ne spustitelné aplikace.
 - Každý modul registruje task `sourcesJar` a publikaci `mavenJava`, pak volá `publishingKlib(this)`.
 - Moduly používající Spring navíc aplikují `kotlin("plugin.spring")`.
-- Těžké/volitelné integrace bývají `compileOnly` (např. `spring-boot-starter-web` v jwt), aby si je konzument zapnul podle potřeby.
+- Těžké/volitelné integrace bývají `compileOnly` (např. `spring-boot-web` v `spring-boot-image`), aby si je konzument zapnul podle potřeby.
 
 ### buildSrc (sdílená build logika)
 - `buildSrc/src/main/kotlin/klibDsl.kt` — `Project.publishingKlib()` konfiguruje repozitář GitHub Packages (`maven.pkg.github.com/petrbalat/klib`, uživatel `petrbalat`, heslo z property `ossrhPassword`). Publikaci měň zde, ne v jednotlivých modulech.

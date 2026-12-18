@@ -25,12 +25,10 @@ dependencies {
 	compileOnly("org.jetbrains.kotlinx:kotlinx-coroutines-reactor")
 
 	api(project(":jdk"))
-	api(project(":ftp"))
 	compileOnly(project(":spring-boot-web"))
 	api("org.imgscalr:imgscalr-lib:4.2")
 	api("org.sejda.imageio:webp-imageio:0.1.6")
 
-	testImplementation(project(":ftp"))
 	testImplementation("org.sejda.imageio:webp-imageio:0.1.6")
 	testImplementation("org.springframework.boot:spring-boot-starter-test") {
 		exclude(group = "org.junit.vintage", module = "junit-vintage-engine")

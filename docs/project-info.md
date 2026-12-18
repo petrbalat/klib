@@ -45,24 +45,6 @@ Spring MVC utility
   - `multipartFileUtils.kt` - MultipartFile utility
 - **Závislosti**: jdk modul, spring-boot-starter-web, kotlin-reflect
 
-### spring-boot-jwt
-JWT autentizace pro Spring Security
-- **Hlavní komponenty**:
-  - `JwtUtil` - generování a validace JWT tokenů (JJWT 0.11.5)
-  - `JWTAuthenticationFilter` - autentizační filtr
-  - `JWTAuthorizationFilter` - autorizační filtr
-  - `JwtMvcSecurityConfiguration` - Spring Security konfigurace
-  - `JacksonSerializerDeserializer` - serializace UserDetails
-  - `AuthResponse` - DTO pro autentizační odpověď
-- **Konfigurace** (application.properties):
-  ```
-  jwt.token.secret=super strong secret
-  jwt.token.clazz=package.name.UserExtendUserDetail
-  jwt.token.expirationDateTime=2d #optional
-  ```
-- **Závislosti**: jdk modul, spring-boot-starter-security, jjwt-api/impl/jackson
-- **Dokumentace**: `JWT_README.md`
-
 ### spring-boot-mail
 Email služba
 - **Hlavní třída**: `SmtpEmailService` - implementace `EmailService`
@@ -80,7 +62,6 @@ Správa a zpracování obrázků
 - **Interface**: `ImageService`
 - **Implementace**:
   - `FileSystemImageService` - lokální filesystem storage
-  - `FtpImageService` - FTP storage
 - **Features**:
   - Upload obrázků
   - Automatický resize (Imgscalr, max 1920px FIT_TO_WIDTH)
@@ -114,28 +95,6 @@ QR kódy
 - **Hlavní třída**: `QRService`
 - **Závislosti**: pravděpodobně ZXing
 
-### geom
-Geometrie a GIS utility
-- **Features**:
-  - PostGIS utility (`postgisUtils.kt`)
-  - LatLong DTO (`LatLongDto`)
-  - GeoPoint Jackson serializers/deserializers
-  - Konstanty pro GIS výpočty
-- **Module**: `GeoPointModule` pro Jackson
-
-### ftp
-FTP client utility
-- **Hlavní třída**: `FTPClientUtils`
-- **Závislosti**: Apache Commons Net
-
-### retrofit2
-Retrofit2 interceptors
-- **Třídy**:
-  - `AuthInterceptor` - token autentizace
-  - `BasicAuthInterceptor` - basic auth
-  - `RetrofitLoggerInterceptor` - logování
-  - `retroUtils.kt` - utility funkce
-
 ## Build & Publishing
 
 ### Gradle konfigurace
@@ -156,7 +115,6 @@ Retrofit2 interceptors
 ### Run konfigurace (.run/)
 - `CLEAN.run.xml`
 - `publish.run.xml` - hlavní publish
-- Individual modul publish konfigurace (např. `klib_jwt [bintrayUpload].run.xml`)
 
 ## Historie verzí (poslední změny)
 
